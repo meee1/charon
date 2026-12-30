@@ -56,6 +56,21 @@
 
 
 
+#define ACK_TURNAROUND_USEC 1500
+
+// Contention before a new frame.  When the channel has just been in use (a
+// frame received, or our own exchange finished) every node with something
+// queued would otherwise start exactly symbol_delay_timeout later and
+// collide: typically the two ends of a link right after an ACK.  Each waits
+// a random number of slots instead; a slot is long enough for a node to hear
+// one that started a slot earlier (RX buffer 1.5 ms + tone detection).  An
+// idle channel costs nothing: the wait counts from the last activity.
+#ifndef CONTEND_SLOTS
+#define CONTEND_SLOTS      2
+#endif
+#define CONTEND_SLOT_USEC  2000
+static long long contend_usec;
+
 static int do_loopback_test = 0;
 static int do_pluto_test = 0;
 static char *save_tx_path = NULL;
@@ -551,22 +566,30 @@ int main (int argc, char **argv) {
 
 ///////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////
-void do_got_ack() {
+void do_got_ack(uint32_t pid) {
   fprintf(stderr, ", time: %lld usec", timer_elapsed_usec(ack_timer) );
-  if(awaiting_ack && !is_broadcast) got_ack=1;  //an ACK with nothing in flight is stale
+  //only the ACK of the frame in flight counts: one with nothing in flight,
+  //or for an earlier frame (another peer answering late), is stale
+  if(awaiting_ack && !is_broadcast && pid==current_pid) got_ack=1;
 }
 ///////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////
-void do_send_ack(uint8_t *ack_mac) {
+void do_send_ack(uint8_t *ack_mac, uint32_t pid) {
 
   memcpy(mac_to_ack, ack_mac, 6);
+
+  //The sender is deaf until its last TX buffer (zero padded to a whole
+  //buffer, 1.3 ms) is out and it has switched back to receive.  We can be
+  //here less than that after its frame ended, so give it time: an ACK sent
+  //straight away is lost and the frame is transmitted again for nothing.
+  usleep(ACK_TURNAROUND_USEC);
 
   disable_rx();
 
   pluto_set_out_gain( tx_output_power_minus_dbm );
   usleep(1);
 
-  do_ofdm_tx(NULL, 0, 0, 0, 0, mac_to_ack, 0);
+  do_ofdm_tx(NULL, 0, 0, 0, 0, mac_to_ack, pid);
 
   pluto_set_out_gain( -80 );
 
@@ -645,8 +668,10 @@ void do_tx( uint8_t *buff, int len, int is_retrans, uint8_t *dst_mac, uint8_t is
 tx_done:
   timer_reset(ack_timer);
   timer_reset(symbol_timer);
+  contend_usec = (random()%CONTEND_SLOTS) * CONTEND_SLOT_USEC;
   timer_reset(agc_timer_fast);
-  timer_reset(agc_timer_slow);
+  //agc_timer_slow counts time without a good frame: transmitting doesn't
+  //restart it, or a busy sender that can't hear its ACKs never recovers
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -659,6 +684,36 @@ void reset_agc_timer(void) {
 ///////////////////////////////////////////////////////////////////////////////////////
 void lbt_backoff(void) {
   timer_reset(symbol_timer);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////
+// Slow AGC recovery: after a second without a good frame, go back to full
+// gain and the chip's fast-attack AGC, so a receiver turned down for a strong
+// peer can hear a weak one again.  Runs from the idle loop as well as the
+// busy one -- a node that only listens would otherwise stay at the low gain
+// for good -- but never in the middle of a frame, which the gain step would
+// corrupt; it then fires as soon as the frame is over.
+static void agc_recover(void) {
+
+  if( timer_elapsed_usec(agc_timer_slow) <= 1000000) return;
+  if( ofdm_rx_channel_busy() ) return;
+
+  rssi = pluto_get_in_rssi();
+  in_gain = pluto_get_in_gain();
+  fprintf(stderr, "\nnoise_floor: %.1f dB, RSSI: %lld, in_gain %lld", cw_tone_get_noise_floor(), rssi, in_gain);
+
+  if( in_gain < 73) {
+    pluto_set_in_gain(73);
+    pluto_set_in_gain_auto_fast();
+
+    first_rx_after_agc_reset=1;
+  }
+
+  timer_reset(agc_timer_slow);
+
+  //seems like a good timer to put this here
+  if(tcp_share_backoff>symbol_delay_timeout) tcp_share_backoff -= symbol_delay_timeout; 
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -681,21 +736,7 @@ void check_agc(void) {
     timer_reset(agc_timer_fast);
   }
 
-  if( timer_elapsed_usec(agc_timer_slow) > 1000000) {
-    fprintf(stderr, "\nnoise_floor: %.1f dB, RSSI: %lld, in_gain %lld", cw_tone_get_noise_floor(), rssi, in_gain);
-
-    if( in_gain < 73) {
-      pluto_set_in_gain(73);
-      pluto_set_in_gain_auto_fast();
-
-      first_rx_after_agc_reset=1;
-    }
-
-    timer_reset(agc_timer_slow);
-
-    //seems like a good timer to put this here
-    if(tcp_share_backoff>symbol_delay_timeout) tcp_share_backoff -= symbol_delay_timeout; 
-  }
+  agc_recover();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -736,12 +777,13 @@ static long long unicast_ack_timeout(int next_retry, int retries_left) {
 void main_loop(void) {
 
   static int rx_mod=0;
+  static int idle_mod=0;
 
   //read, but don't wait around
   pluto_receive();
 
   //read while receiving, and while waiting for the ACK of the frame in flight
-  while( ofdm_rx_state() != OFDMFRAMESYNC_STATE_SEEKPLCP ||
+  while( ofdm_rx_channel_busy() ||
             (awaiting_ack && !got_ack && timer_elapsed_usec(ack_timer)<ack_timeout) ) {
 
     pluto_receive();
@@ -749,11 +791,14 @@ void main_loop(void) {
     if(rx_mod++%256==0) {
       check_agc();
       timer_reset(symbol_timer);
+      contend_usec = (random()%CONTEND_SLOTS) * CONTEND_SLOT_USEC;
     }
   } 
 
+  if(idle_mod++%16==0) agc_recover();
+
   //transmit
-  if( ofdm_rx_state() == OFDMFRAMESYNC_STATE_SEEKPLCP) {
+  if( !ofdm_rx_channel_busy() ) {
 
     long long now_usec = timer_now_usec();
     long long ack_elapsed = timer_elapsed_since(ack_timer, now_usec);
@@ -798,7 +843,7 @@ void main_loop(void) {
 
     tcp_share_backoff=0; //don't do this for now
     //start a new tx?
-    if( !awaiting_ack && n>0 && sym_elapsed>(symbol_delay_timeout+tcp_share_backoff) ) {  //leave some bw.  better sharing of multiple tcp connections
+    if( !awaiting_ack && n>0 && sym_elapsed>(symbol_delay_timeout+tcp_share_backoff+contend_usec) ) {  //leave some bw.  better sharing of multiple tcp connections
 
       if(!is_broadcast) {
         if( n  < 128 ) max_retrans = max_short_retrans;
@@ -829,8 +874,8 @@ void main_loop(void) {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 // 1024 float complex samples = 8 KB; comfortably fits Cortex-A9 32 KB L1
-// D-cache.  With the 8192-sample IIO RX buffer this means at most 8
-// do_ofdm_rx_batch invocations per refill instead of 32.
+// D-cache.  With the 2048-sample IIO RX buffer this means at most 2
+// do_ofdm_rx_batch invocations per refill.
 #define IQ_BATCH_SIZE 1024
 static float complex iq_batch[IQ_BATCH_SIZE];
 

@@ -140,6 +140,14 @@ int ofdm_rx_state() {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Carrier sense for the MAC: a frame is being received, or a CW tone has just
+// announced one (about 200 samples before liquid finds the preamble).
+int ofdm_rx_channel_busy(void) {
+  return rx_gate_open || ofdm_rx_state() != OFDMFRAMESYNC_STATE_SEEKPLCP;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////
 // XO (DCXO / xo_correction) tuning from CRC-valid frames.
 //
 // The frame's CFO is the CW-tone estimate the samples were de-rotated by
@@ -229,12 +237,13 @@ is_accept=0;
 
     // CRC-valid frame from a peer: its end-of-frame NCO frequency is a
     // reliable CFO measurement (see ofdm_rx_accumulate_xo_cfo).
-    if( _payload_len==6 || (_payload_len > (unsigned int) charon_added_length &&
+    if( _payload_len==CHARON_ACK_LEN || (_payload_len > (unsigned int) charon_added_length &&
                             memcmp( &(ethhdr_charon->src_mac), ofdm0_mac, 6) != 0) )
       ofdm_rx_accumulate_xo_cfo();
 
-    if( _payload_len==6) {
+    if( _payload_len==CHARON_ACK_LEN) {
       memcpy(rec_ack, _payload, 6);
+      memcpy(&in_pid, &_payload[6], 4);   //the frame this ACK is for
 
       if( memcmp(rec_ack, ofdm0_mac, 6)==0) {
         is_ack=1;
@@ -353,7 +362,7 @@ is_accept=0;
           rec_ack[4],
           rec_ack[5]
         );
-      do_got_ack();
+      do_got_ack(in_pid);
       return 0;
     }
 
@@ -362,12 +371,12 @@ is_accept=0;
       //broadcasts are repeated bcast_retrans times, so dedup them too (no ACK)
       if( is_dup(in_pid) ) {
         fprintf(stderr, "\nRF_IN->dropping duplicate.%s gain: %lld", is_broadcast ? "" : "  sending ACK,", rx_gain);
-        if(!is_broadcast) do_send_ack(ack_mac);
+        if(!is_broadcast) do_send_ack(ack_mac, in_pid);
         return 0;
       }
       
       add_dup(in_pid);
-      if(!is_broadcast) do_send_ack(ack_mac);
+      if(!is_broadcast) do_send_ack(ack_mac, in_pid);
 
       if( write_tap_dev(frame_buffer, frame_len) == frame_len) {
         fprintf(stderr, "\nRF_IN->TAPDEV_OUT_, len=%d, rssi: %3.1f dBm, rx EVM %3.1f dB, in-gain: %lld dB, d-rate %d Kbps, ", frame_len, rssi_dbm, _stats.evm, rx_gain, data_rate_kbps);

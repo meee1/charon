@@ -35,7 +35,7 @@
 //default values if not set manually in the u-boot environment
 #define DEFAULT_ENABLE_CHARON 1 
 #define DEFAULT_FREQ_OFFSET_PPM 0
-#define DEFAULT_OGM_INTERVAL 1000
+#define DEFAULT_OGM_INTERVAL 10000
 #define DEFAULT_MAX_TCP_SEGS 2
 #define DEFAULT_MAX_SHORT_RETRANS 8 
 #define DEFAULT_MAX_LONG_RETRANS 1 
@@ -49,7 +49,7 @@
 #define DEFAULT_MAX_TCP_SHARE_BACKOFF (DEFAULT_SYMBOL_DELAY*12); 
 #define DEFAULT_TXRX_FREQ_HZ 915000000
 #define DEFAULT_SAMPLE_FREQ_HZ 1400000
-#define DEFAULT_RF_BANDWIDTH_HZ ((int)(DEFAULT_SAMPLE_FREQ_HZ * 1.3))
+#define DEFAULT_RF_BANDWIDTH_HZ DEFAULT_SAMPLE_FREQ_HZ
 #define DEFAULT_TX_OUTPUT_POWER -10
 #define MIN_TX_OUTPUT_POWER -89   //AD9361 TX hardwaregain range is -89.75..0 dB
 
@@ -305,6 +305,11 @@ void read_config() {
   if( sample_freq_hz != DEFAULT_SAMPLE_FREQ_HZ ) {
     fprintf(stderr, "\nsample_freq_hz %lld is not supported.  using %d", sample_freq_hz, DEFAULT_SAMPLE_FREQ_HZ);
     sample_freq_hz = DEFAULT_SAMPLE_FREQ_HZ;
+  }
+  //analog filter bandwidth: between the occupied bandwidth and twice the sample rate
+  if( rf_bandwidth < DEFAULT_SAMPLE_FREQ_HZ * 8 / 10 || rf_bandwidth > DEFAULT_SAMPLE_FREQ_HZ * 2 ) {
+    fprintf(stderr, "\nrf_bandwidth %lld is out of range.  using default of %d hz", rf_bandwidth, DEFAULT_RF_BANDWIDTH_HZ);
+    rf_bandwidth = DEFAULT_RF_BANDWIDTH_HZ;
   }
   //the DCXO loop divides by this
   if( dcxo_ppb_per_lsb == 0.0 ) {

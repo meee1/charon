@@ -43,6 +43,11 @@
 
 #define XO_BASE_HZ 40000000LL
 
+#ifndef RX_BUFFER_SAMPLES
+#define RX_BUFFER_SAMPLES  2048
+#endif
+#define RX_KERNEL_BUFFERS  16
+
 static struct iio_device *phy;
 static struct iio_device *tx_dev;
 static struct iio_device *rx_dev;
@@ -170,6 +175,44 @@ void pluto_run_dc_quad_calibration(void) {
 
 ///////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////
+// Set the sample rate and have libad9361 design the digital FIR for it.
+//
+// Fpass/Fstop are one-sided baseband frequencies.  The OFDM signal occupies
+// +/-0.41 of the sample rate (26 of 64 subcarriers each side) and Nyquist is
+// at 0.5.  The passband runs to Nyquist and the stopband starts at 0.6: the
+// FIR then removes adjacent-channel energy and noise that would fold into
+// the band on RX, and the interpolation images on TX.  (With the passband
+// edge at the full sample rate, as before, the FIR was flat to twice Nyquist
+// and filtered nothing.)  Keeping the passband flat all the way to Nyquist
+// leaves a frame with a large CFO untouched until its edge reaches Nyquist,
+// at 0.09 of the sample rate = 126 kHz; what folds from 0.5..0.6 lands on
+// 0.4..0.5, outside the subcarriers of an on-frequency signal.
+//
+// The analog filter bandwidth is the rf_bandwidth setting.
+//
+// If the designer can't meet this, fall back to the wide-open filter so the
+// sample rate is still set.
+static int pluto_set_rate_and_filter(unsigned long rate) {
+  unsigned long fpass = rate / 2;
+  unsigned long fstop = rate * 6 / 10;
+  unsigned long wnom = (unsigned long)rf_bandwidth;
+  int ret;
+
+  fprintf(stderr, "\n[pluto] setting bb rate custom filter manual: rate=%lu Fpass=%lu Fstop=%lu wnom_tx=%lu wnom_rx=%lu",
+          rate, fpass, fstop, wnom, wnom);
+  ret = ad9361_set_bb_rate_custom_filter_manual(phy, rate, fpass, fstop, wnom, wnom);
+  if (ret < 0) {
+    fprintf(stderr, "\n[pluto] ERROR: ad9361_set_bb_rate_custom_filter_manual failed: %d, falling back to Fpass=%lu Fstop=%lu",
+            ret, rate, rate * 5 / 4);
+    ret = ad9361_set_bb_rate_custom_filter_manual(phy, rate, rate, rate * 5 / 4, rate, rate);
+    if (ret < 0)
+      fprintf(stderr, "\n[pluto] ERROR: fallback filter failed too: %d", ret);
+  }
+  return ret;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////
 struct iio_context * pluto_init_txrx() {
 
     fprintf(stderr, "\n[pluto] creating local IIO context...");
@@ -209,17 +252,7 @@ struct iio_context * pluto_init_txrx() {
     iio_channel_enable(tx0_i);
     iio_channel_enable(tx0_q);
 
-    {
-      unsigned long rate = (unsigned long)sample_freq_hz;
-      unsigned long fpass = rate;            // passband edge at full sample rate
-      unsigned long fstop = fpass * 5 / 4;  // stopband 25% beyond passband
-      unsigned long wnom = rate;             // analog filter at full sample rate
-      fprintf(stderr, "\n[pluto] setting bb rate custom filter manual: rate=%lu Fpass=%lu Fstop=%lu wnom_tx=%lu wnom_rx=%lu",
-              rate, fpass, fstop, wnom, wnom);
-      int ret = ad9361_set_bb_rate_custom_filter_manual(phy, rate, fpass, fstop, wnom, wnom);
-      if (ret < 0)
-        fprintf(stderr, "\n[pluto] ERROR: ad9361_set_bb_rate_custom_filter_manual failed: %d", ret);
-    }
+    pluto_set_rate_and_filter((unsigned long)sample_freq_hz);
 
     {
       long long hw_sfreq = 0, hw_rx_bw = 0, hw_tx_bw = 0, hw_rx_lo = 0, hw_tx_lo = 0;
@@ -255,14 +288,16 @@ struct iio_context * pluto_init_txrx() {
 
     //RX Buffer
     if(!pluto_rx_initialized) {
-      // 8192 samples ≈ 5.9 ms at 1.4 MHz.  Bigger buffers add ACK tail
-      // latency (a frame received early in a refill window has to wait
-      // for the buffer to drain before the demodulator sees it); smaller
-      // buffers raise refill-syscall rate.  At 1.4 MS/s this is ~170
-      // refills/sec, which is well under any meaningful overhead, while
-      // staying comfortably below the 25 ms default ack_delay_timeout.
-      fprintf(stderr, "\n[pluto] creating RX buffer (8192 samples)...");
-      rxbuf = iio_device_create_buffer(rx_dev, 8192, false);
+      // The non-blocking refill only hands over whole buffers, so the
+      // buffer length is how stale the receiver's view of the channel can
+      // be: it sets the carrier-sense blind window of the MAC (a frame that
+      // started less than a buffer ago isn't seen yet) and adds to the ACK
+      // turnaround.  2048 samples is 1.5 ms at 1.4 MS/s, about 680 refills
+      // a second.  More kernel buffers keep the same ~23 ms of slack as
+      // before (4 x 8192) for when the main loop is busy elsewhere.
+      iio_device_set_kernel_buffers_count(rx_dev, RX_KERNEL_BUFFERS);
+      fprintf(stderr, "\n[pluto] creating RX buffer (%d samples)...", RX_BUFFER_SAMPLES);
+      rxbuf = iio_device_create_buffer(rx_dev, RX_BUFFER_SAMPLES, false);
 
 
       if (!rxbuf) {
@@ -433,15 +468,7 @@ void pluto_set_in_sample_freq(long long sfreq) {
         "sampling_frequency",
         sfreq);
 
-    {
-      unsigned long rate = (unsigned long)sfreq;
-      unsigned long fpass = rate;
-      unsigned long fstop = fpass * 5 / 4;
-      unsigned long wnom = rate;
-      int ret = ad9361_set_bb_rate_custom_filter_manual(phy, rate, fpass, fstop, wnom, wnom);
-      if (ret < 0)
-        fprintf(stderr, "\n[pluto] ERROR: ad9361_set_bb_rate_custom_filter_manual failed: %d", ret);
-    }
+    pluto_set_rate_and_filter((unsigned long)sfreq);
 
     pluto_log_filter_chain(phy);
 

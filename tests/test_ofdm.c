@@ -61,6 +61,8 @@ extern uint8_t write_tap_dev_last_buf[];
 #define TX_CAPTURE_MAX 65536
 extern float complex tx_capture[];
 extern int tx_capture_len;
+extern uint32_t send_ack_last_pid;
+extern uint32_t got_ack_last_pid;
 extern int xo_correction_call_count;
 extern float xo_correction_last_cfo;
 void do_ofdm_rx_batch(float complex *samples, int n);
@@ -149,7 +151,7 @@ static void test_do_ofdm_tx_skip_self(void) {
 }
 
 static void test_do_ofdm_tx_ack_frame(void) {
-    TEST_BEGIN("ofdm_tx: ACK frame (len=0) sends 6-byte payload");
+    TEST_BEGIN("ofdm_tx: ACK frame (len=0) is transmitted");
     reset_shim_counters();
 
     uint8_t dst_mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02};
@@ -454,7 +456,41 @@ static void test_air_frame_delivered(void) {
     TEST_ASSERT(write_tap_dev_last_len == (int)sizeof(payload));
     TEST_ASSERT(memcmp(write_tap_dev_last_buf, payload, sizeof(payload)) == 0);
     TEST_ASSERT_MSG(send_ack_call_count == 1, "unicast frame should be ACKed");
+    TEST_ASSERT_MSG(send_ack_last_pid == 0x1001, "the ACK names the frame it is for");
     TEST_ASSERT_MSG(ofdm_rx_state() == OFDMFRAMESYNC_STATE_SEEKPLCP, "receiver idle after the frame");
+    TEST_PASS();
+}
+
+static void test_air_ack_carries_pid(void) {
+    TEST_BEGIN("air: ACK reaches the node it names, with the frame's pid");
+    air_setup();
+
+    // node A ACKs node B's frame 0xC0FFEE
+    memcpy(ofdm0_mac, air_mac_a, 6);
+    tx_capture_len = 0;
+    do_ofdm_tx(NULL, 0, 0, 0, 0, (uint8_t *)air_mac_b, 0xC0FFEE);
+    air_rx(0, 0.0);
+    TEST_ASSERT_MSG(got_ack_call_count == 1, "B should get the ACK");
+    TEST_ASSERT_MSG(got_ack_last_pid == 0xC0FFEE, "with the pid of the ACKed frame");
+    TEST_ASSERT(write_tap_dev_call_count == 0 && send_ack_call_count == 0);
+
+    // the same ACK heard by a third node is not for it
+    reset_shim_counters();
+    ofdm_rx_reset();
+    memcpy(ofdm0_mac, air_mac_a, 6);
+    do_ofdm_tx(NULL, 0, 0, 0, 0, (uint8_t *)air_mac_b, 0xC0FFEE);
+    {
+        static const uint8_t mac_c[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x03};
+        int n = 0, i;
+        memcpy(ofdm0_mac, mac_c, 6);
+        for (i = 0; i < AIR_LEAD + tx_capture_len + AIR_TAIL; i++) {
+            float complex s = (i >= AIR_LEAD && i < AIR_LEAD + tx_capture_len) ? tx_capture[i - AIR_LEAD] : 0.0f;
+            air_buf[n++] = s + air_noise() + _Complex_I * air_noise();
+        }
+        for (i = 0; i < n; i += AIR_BATCH)
+            do_ofdm_rx_batch(&air_buf[i], (n - i > AIR_BATCH) ? AIR_BATCH : (n - i));
+    }
+    TEST_ASSERT_MSG(got_ack_call_count == 0, "an ACK for another node is ignored");
     TEST_PASS();
 }
 
@@ -570,6 +606,7 @@ int main(void) {
 
     // Over-the-air path (CW-tone gate, CFO de-rotation)
     RUN_TEST(test_air_frame_delivered);
+    RUN_TEST(test_air_ack_carries_pid);
     RUN_TEST(test_air_wide_cfo);
     RUN_TEST(test_air_gate_needs_cw_tone);
     RUN_TEST(test_air_gate_rearms);

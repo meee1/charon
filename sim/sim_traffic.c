@@ -30,6 +30,9 @@
 //   CHARON_SIM_TRAFFIC_LEN  UDP payload bytes per frame (default 200, max TAP_MTU-28)
 //   CHARON_SIM_PEERS        comma-separated peer IPs (unicast, round-robin)
 //                           or "bcast" for broadcast frames
+//   CHARON_SIM_TRAFFIC_START_S / CHARON_SIM_TRAFFIC_STOP_S
+//                           only offer frames in this window, in seconds after start
+//                           (default: from 0, no stop)
 //   CHARON_SIM_NODE         node id used in log lines
 //
 // Each frame is a real Ethernet/IPv4/UDP frame whose payload carries a magic,
@@ -100,6 +103,7 @@ static struct {
 static unsigned long st_gen, st_rx_ok, st_rx_bad, st_lost, st_dup;
 static double st_lat_sum;
 static double t0_s, last_print_s;
+static double start_after_s = 0.0, stop_after_s = -1.0;   // traffic window; stop < 0: never
 
 ///////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -152,6 +156,8 @@ void sim_traffic_init(const uint8_t *mac, uint32_t ip32) {
   if (payload_len < (int)sizeof(sim_payload_hdr)) payload_len = sizeof(sim_payload_hdr);
   if (payload_len > TAP_MTU - IP_HLEN_ - UDP_HLEN_) payload_len = TAP_MTU - IP_HLEN_ - UDP_HLEN_;
   if ((v = getenv("CHARON_SIM_NODE"))) node_id = atoi(v);
+  if ((v = getenv("CHARON_SIM_TRAFFIC_START_S"))) start_after_s = atof(v);
+  if ((v = getenv("CHARON_SIM_TRAFFIC_STOP_S"))) stop_after_s = atof(v);
 
   if ((v = getenv("CHARON_SIM_PEERS"))) {
     if (strcmp(v, "bcast") == 0) {
@@ -191,6 +197,7 @@ int sim_traffic_read(uint8_t *buf, int max_len, uint8_t *dst_mac, uint8_t *is_br
   maybe_print_stats(now);
 
   if (pps <= 0.0 || (!bcast && npeers == 0) || now < next_due_s) return 0;
+  if (now - t0_s < start_after_s || (stop_after_s >= 0.0 && now - t0_s > stop_after_s)) return 0;
   // Offered load is paced; if the MAC was busy, don't burst to catch up.
   next_due_s = (now - next_due_s > 1.0) ? now + next_gap_s() : next_due_s + next_gap_s();
 

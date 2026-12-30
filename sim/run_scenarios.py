@@ -168,7 +168,8 @@ def run_sim(name, n_nodes, chan=(), node_env=None, traffic=None, duration=30,
 
     chan:      rfchan key=value settings
     node_env:  {node: {uboot_key: value}} extra config per node ('*' = all)
-    traffic:   {node: (pps, peers, length)}; peers = list of node ids or 'bcast'
+    traffic:   {node: (pps, peers, length[, start_s, stop_s])}; peers = list of
+               node ids or 'bcast'; start_s/stop_s limit when frames are offered
     """
     node_env = node_env or {}
     traffic = traffic or {}
@@ -216,7 +217,11 @@ def run_sim(name, n_nodes, chan=(), node_env=None, traffic=None, duration=30,
             # which read_config() would otherwise create (needs root)
             env["CHARON_SIM_TRAFFIC"] = "0"
         else:
-            pps, peers, length = traffic.get(i, (0, [], 200))
+            pps, peers, length, *window = traffic.get(i, (0, [], 200))
+            if len(window) > 0:
+                env["CHARON_SIM_TRAFFIC_START_S"] = str(window[0])
+            if len(window) > 1:
+                env["CHARON_SIM_TRAFFIC_STOP_S"] = str(window[1])
             env["CHARON_SIM_TRAFFIC"] = str(pps)
             env["CHARON_SIM_TRAFFIC_LEN"] = str(length)
             env["CHARON_SIM_PEERS"] = "bcast" if peers == "bcast" else \
@@ -761,6 +766,26 @@ def agc_dynamic_range(res):
     res.metric("delivery_to_B", d)
     res.metric("adc_clipped_samples", clipped)
     res.check("B receives >= 85% from near and far senders", d >= 0.85, "%.1f%%" % (100 * d))
+
+
+@scenario(quick=True)
+def agc_idle_recovery(res):
+    """A node that only listens gets its gain back after a strong sender leaves."""
+    # B (node 1) overhears A's strong frames (addressed to an unreachable node,
+    # so B never transmits) and turns its gain down.  A stops at 8 s; from 12 s
+    # the weak sender C broadcasts.  B has to be back at full gain by itself.
+    r = run_sim("agc_idle_recovery", 3,
+                ["link.0-1.loss_db=20", "link.2-1.loss_db=75", "link.0-2.loss_db=160"],
+                traffic={0: (20, [2], 200, 0, 8), 2: (10, "bcast", 200, 12)}, duration=30)
+    res.add_run(r)
+    gains = [g.get("rx_gain_db", 0) for g in r.gt_nodes.get(1, [])]
+    d = r.delivery(2, 1)
+    res.metric("B_min_gain_db", min(gains) if gains else 0)
+    res.metric("B_final_gain_db", gains[-1] if gains else 0)
+    res.metric("delivery_C_to_B", d)
+    res.check("B turned its gain down for the strong sender", bool(gains) and min(gains) < 60,
+              "min %.0f dB" % (min(gains) if gains else 0))
+    res.check("B receives >= 90% from the weak sender afterwards", d >= 0.90, "%.1f%%" % (100 * d))
 
 
 @scenario(quick=True)

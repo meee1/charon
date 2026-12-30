@@ -54,6 +54,7 @@
 #define ETH_BATMAN_TYPE 0x4305
 #define ETH_CHARON_TYPE 0x0420
 #define CHARON_ACK_MAGIC 0x2984302A
+#define CHARON_ACK_LEN 10   //ACK payload: MAC of the node being ACKed + pid of the frame
 
 #ifndef htons
 #define htons(A) ((((uint16_t)(A) & 0xff00) >> 8) | \

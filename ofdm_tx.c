@@ -113,6 +113,7 @@ int do_ofdm_tx( uint8_t *buffer, int len, int is_retrans, int do_dump_rx, int is
 
  long long elapsed;
  int tx_samples = 0;
+ int remaining;
  charon_frame *charonframe = (charon_frame *) &ofdm_payload[0];  
  eth_hdr *ethhdr_charon = (eth_hdr *) &(charonframe->ethhdr_charon);
 
@@ -129,9 +130,10 @@ int do_ofdm_tx( uint8_t *buffer, int len, int is_retrans, int do_dump_rx, int is
       memcpy( &(charonframe->first_four) , &out_pid, 4);  //normal frame
     }
     else {
-      //charonframe->first_four = htonl( CHARON_ACK_MAGIC );  //ack frame
-      memcpy( ofdm_payload, dst_ofdm0_mac, 6 );  //make ack 6-bytes
-      tlen = 6;
+      //ack frame: who is being ACKed, and for which frame
+      memcpy( ofdm_payload, dst_ofdm0_mac, 6 );
+      memcpy( &ofdm_payload[6], &out_pid, 4 );
+      tlen = CHARON_ACK_LEN;
       goto do_send;
     }
 
@@ -169,14 +171,21 @@ do_send:
 
   fprintf(stderr, ", frame assembly time: %lld usec, tlen %d", elapsed, tlen);
 
+  // Write exactly the frame's samples.  Filling whole 20-symbol chunks left
+  // up to 1.1 ms of zeros behind the frame, during which this node was still
+  // "transmitting" (receiver detuned) and deaf to a prompt ACK.
+  remaining = (int) ofdmflexframegen_getframelen(ofdm_fg) * (OFDM_M+CP_LEN);
+
   timer_reset(timer1);
   while(1) {
+    int chunk = (remaining > (OFDM_M+CP_LEN)*20) ? (OFDM_M+CP_LEN)*20 : remaining;
 
-    ofdm_last_symbol = ofdmflexframegen_write(ofdm_fg, ofdm_symbol_buffer, (OFDM_M+CP_LEN)*20 );
-    pluto_transmit(ofdm_symbol_buffer, (OFDM_M+CP_LEN)*20, do_dump_rx, ofdm_last_symbol); 
-    tx_samples += (OFDM_M+CP_LEN)*20;
+    ofdm_last_symbol = ofdmflexframegen_write(ofdm_fg, ofdm_symbol_buffer, chunk );
+    remaining -= chunk;
+    pluto_transmit(ofdm_symbol_buffer, chunk, do_dump_rx, remaining==0); 
+    tx_samples += chunk;
 
-    if(ofdm_last_symbol) {
+    if(remaining==0) {
       elapsed = timer_elapsed_usec(timer1);
       fprintf(stderr, ", frame tx time: %lld usec", elapsed);
       return tx_samples;

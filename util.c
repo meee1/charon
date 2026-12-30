@@ -135,11 +135,22 @@ if(fp!=NULL) pclose(fp);
 }
 ////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////
-#define ROUTE_CACHE_TTL_USEC 2000000  // 2 seconds
-static uint8_t cached_route[6];
-static char    cached_mac[18];
-static int     cache_valid = 0;
-static timer_obj *route_cache_timer = NULL;
+// Next-hop cache.  A relay alternates between several neighbours, so the
+// cache holds a few destinations, and it remembers misses too (for a shorter
+// time): every lookup reads batman's originator table, or forks batctl where
+// debugfs isn't there, while the receiver isn't being serviced.
+#define ROUTE_CACHE_SIZE          8
+#define ROUTE_CACHE_TTL_USEC      2000000   // known route: 2 seconds
+#define ROUTE_CACHE_MISS_TTL_USEC 500000    // no route: retry after 0.5 seconds
+
+static struct {
+  char      mac[18];      // destination originator, "xx:xx:xx:xx:xx:xx"
+  uint8_t   route[6];     // next hop
+  int       found;        // 0: the lookup found no route
+  int       valid;
+  long long stamp_usec;
+} route_cache[ROUTE_CACHE_SIZE];
+static int route_cache_next;   // slot the next new destination replaces
 
 static int do_batman_route_lookup(const char*org_dest_mac_a, uint8_t *dst_route){
 
@@ -267,27 +278,37 @@ int is_batman_route(const char*org_dest_mac_a, uint8_t *dst_route){
     return 1;
   }
 
-  if(route_cache_timer == NULL) {
-    route_cache_timer = create_timer();
-    timer_reset(route_cache_timer);
+  long long now = timer_now_usec();
+  int slot = -1;
+  int i;
+
+  for(i = 0; i < ROUTE_CACHE_SIZE; i++) {
+    if(route_cache[i].valid && strncmp(org_dest_mac_a, route_cache[i].mac, 17) == 0) {
+      slot = i;
+      break;
+    }
   }
 
-  if(cache_valid && strncmp(org_dest_mac_a, cached_mac, 17) == 0 &&
-     timer_elapsed_usec(route_cache_timer) < ROUTE_CACHE_TTL_USEC) {
-    memcpy(dst_route, cached_route, 6);
-    return 1;
+  if(slot >= 0) {
+    long long ttl = route_cache[slot].found ? ROUTE_CACHE_TTL_USEC : ROUTE_CACHE_MISS_TTL_USEC;
+    if(now - route_cache[slot].stamp_usec < ttl) {
+      if(route_cache[slot].found) memcpy(dst_route, route_cache[slot].route, 6);
+      return route_cache[slot].found;
+    }
+  }
+  else {
+    slot = route_cache_next;
+    route_cache_next = (route_cache_next + 1) % ROUTE_CACHE_SIZE;
   }
 
   int result = do_batman_route_lookup(org_dest_mac_a, dst_route);
-  if(result) {
-    strncpy(cached_mac, org_dest_mac_a, 17);
-    cached_mac[17] = '\0';
-    memcpy(cached_route, dst_route, 6);
-    cache_valid = 1;
-    timer_reset(route_cache_timer);
-  } else {
-    cache_valid = 0;
-  }
+
+  strncpy(route_cache[slot].mac, org_dest_mac_a, 17);
+  route_cache[slot].mac[17] = '\0';
+  if(result) memcpy(route_cache[slot].route, dst_route, 6);
+  route_cache[slot].found = result;
+  route_cache[slot].valid = 1;
+  route_cache[slot].stamp_usec = timer_now_usec();
 
   return result;
 }
