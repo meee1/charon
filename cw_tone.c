@@ -93,6 +93,17 @@ static float         cw_noise_power;   // last valid mean power (linear), surviv
 #define CW_TONE_STALL        8                              // samples without power growth
 #define CW_TONE_ARM_MAX      (CW_TONE_LEN + CW_TONE_GUARD)  // give up waiting after this
 #define CW_TONE_METRIC_MAX   1.05f   // tone+noise can't exceed 1; OFDM data can
+// The estimate steers the receiver (ofdm_rx.c de-rotates the frame by it and
+// only then runs the frame synchronizer), so a detection is only reported
+// when the window really holds a tone end to end:
+//  - the sliding sums are recomputed exactly from the buffer first.  They
+//    are float running sums, and after a strong signal their rounding
+//    residue can dwarf a weak one;
+//  - the lag-64 correlation must be coherent too.  A window the tone has
+//    only partly entered passes the lag-4 test but not this one.
+#define CW_TONE_FINE_THRESH  0.70f
+#define CW_TONE_RESYNC       2048    // samples between exact recomputations
+static int           cw_resync_count;
 static int           cw_armed;
 static int           cw_armed_count;
 static int           cw_stall;
@@ -118,6 +129,7 @@ void cw_tone_init(void)
     cw_power       = 0.0f;
     cw_noise_power = 0.0f;
     cw_armed       = 0;
+    cw_resync_count = 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -132,6 +144,29 @@ void cw_tone_reset(void)
     cw_detected    = 0;
     cw_autocorr    = 0.0f + 0.0f * _Complex_I;
     cw_power       = 0.0f;
+    cw_armed       = 0;
+    cw_resync_count = 0;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Recompute the sliding sums exactly from the (full) buffer: total power and
+// the circular lag-CW_TONE_COARSE_LAG autocorrelation the per-sample update
+// maintains.
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+static void cw_tone_resync(void)
+{
+    int n;
+    float power = 0.0f;
+    float complex autocorr = 0.0f + 0.0f * _Complex_I;
+
+    for (n = 0; n < CW_TONE_LEN; n++) {
+        float complex late = cw_buf[(n + CW_TONE_COARSE_LAG) % CW_TONE_LEN];
+        power    += crealf(cw_buf[n]) * crealf(cw_buf[n]) + cimagf(cw_buf[n]) * cimagf(cw_buf[n]);
+        autocorr += late * conjf(cw_buf[n]);
+    }
+    cw_power = power;
+    cw_autocorr = autocorr;
+    cw_resync_count = 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -200,6 +235,9 @@ int cw_tone_execute(float complex sample)
 
     cw_buf_idx = (cw_buf_idx + 1) % CW_TONE_LEN;
 
+    if (++cw_resync_count >= CW_TONE_RESYNC)
+        cw_tone_resync();
+
     // Latch raw power for noise floor getter (log10f deferred to read time).
     cw_noise_power = cw_power;
 
@@ -236,12 +274,29 @@ int cw_tone_execute(float complex sample)
     } else {
         cw_stall++;
     }
-    if (above && cw_stall < CW_TONE_STALL && cw_armed_count < CW_TONE_ARM_MAX)
+    if (!above) {
+        // Dipped back under the threshold while the tone was still entering
+        // (the first crossing sits right at it): not a detection.  Re-arms
+        // at the next crossing.
+        cw_armed = 0;
+        return 0;
+    }
+    if (cw_stall < CW_TONE_STALL && cw_armed_count < CW_TONE_ARM_MAX)
         return 0;
     cw_armed = 0;
 
-    // Detected: compute the unsquared metric for diagnostics.
-    cw_peak_metric = sqrtf(corr_sq) / power_scaled;
+    // Decision point: validate against exact sums.
+    cw_tone_resync();
+    if (cw_power < CW_TONE_PWR_THRESH)
+        return 0;
+    power_scaled = cw_power * CW_POWER_SCALE_RATIO;
+    corr_sq = crealf(cw_autocorr) * crealf(cw_autocorr)
+            + cimagf(cw_autocorr) * cimagf(cw_autocorr);
+    if (corr_sq < CW_TONE_CORR_THRESH_SQ * power_scaled * power_scaled ||
+        corr_sq > CW_TONE_METRIC_MAX * CW_TONE_METRIC_MAX * power_scaled * power_scaled)
+        return 0;
+
+    float peak_metric = sqrtf(corr_sq) / power_scaled;
 
     float coarse_cfo = cargf(cw_autocorr) / (2.0f * (float)M_PI * (float)CW_TONE_COARSE_LAG);
 
@@ -261,8 +316,13 @@ int cw_tone_execute(float complex sample)
     for (n = 0; n < CW_TONE_HALF; n++)
         autocorr_fine += derot_buf[n + CW_TONE_HALF] * conjf(derot_buf[n]);
 
+    // The tone must span the window: lag-64 pairs are coherent only then.
+    if (cabsf(autocorr_fine) < CW_TONE_FINE_THRESH * 0.5f * cw_power)
+        return 0;
+
     float fine_cfo = cargf(autocorr_fine) / (2.0f * (float)M_PI * (float)CW_TONE_HALF);
 
+    cw_peak_metric = peak_metric;
     cw_cfo_est = coarse_cfo + fine_cfo;
     cw_detected = 1;
     return 1;

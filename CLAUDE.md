@@ -43,7 +43,8 @@ pluto.c           PlutoSDR hardware interface via libiio/AD9361 (AGC, frequency,
 ofdm_tx.c         OFDM frame modulation using liquid-dsp ofdmflexframegen
 ofdm_rx.c         OFDM frame demodulation using liquid-dsp ofdmflexframesync
 tap_device.c      TAP network device (ofdm0) creation, bridge setup, frame wrapping
-tcp_subs.c        TCP MSS/window rewriting to prevent link overflow
+tcp_subs.c        TCP MSS/window rewriting to prevent link overflow (TCP checksum
+                  adjusted incrementally, RFC 1624)
 config.c          Runtime config via PlutoSDR u-boot environment (fw_printenv), and
                   network bridge setup (batman-adv, TAP, mesh-bridge, taskset)
 util.c            Batman-adv route table parsing
@@ -54,13 +55,15 @@ glibc_compat.c    glibc compatibility shims — wraps __isoc23_strtol, __isoc23_
 
 cw_tone.c         CW tone CFO estimator — TX generates 128-sample Fs/4 tone (350 kHz)
                   plus 16-sample guard, RX detects via two-stage autocorrelation
-                  and estimates carrier frequency offset
+                  and estimates carrier frequency offset.  The detection gates
+                  liquid-dsp's frame synchronizer (see ofdm_rx.c)
 
 ofdm_conf.h       OFDM parameters (64 subcarriers, QPSK, FEC, 1x decimation)
 ofdm.h            liquid-dsp internal struct definitions
 ethernet.h        Ethernet frame structures
 
-filters/pluto/    Pre-calculated FIR filter coefficients (131 KB)
+filters/pluto/    Pre-calculated FIR filter coefficients (131 KB; no longer used —
+                  the filter is designed at startup by libad9361)
 third_party/      Bundled libfec (FEC) and libtuntap (TAP device)
 example/          Loopback and file transfer examples
   QUICKREF.md     Quick reference for example build and usage
@@ -95,18 +98,19 @@ deploy_callgrind.sh             Script to deploy and run Callgrind/Valgrind prof
 ## Signal Flow
 
 ```
-RX: AD9361 IQ samples -> pluto.c -> ofdm_rx.c (CW tone CFO + demodulate) -> tap_device.c -> Linux stack
+RX: AD9361 IQ samples -> pluto.c -> ofdm_rx.c (CW tone gate + CFO de-rotation, demodulate) -> tap_device.c -> Linux stack
 TX: tap_device.c -> ofdm_tx.c (CW tone + modulate) -> pluto.c -> AD9361 RF output
 MAC: charon.c manages frame queueing, ACK tracking, retransmission, batman frame wrapping
 ```
 
 ### CFO Estimation (`cw_tone.c`)
 
-A single CW (continuous wave) tone at Fs/4 (350 kHz) is used for carrier frequency offset estimation.
+A single CW (continuous wave) tone at Fs/4 (350 kHz) precedes every frame. The receiver uses it for
+wide-range carrier frequency offset estimation and as a cheap "frame coming" trigger.
 The tone is offset from DC to avoid carrier leakage in the AD9361 direct-conversion receiver.
 
 - **TX**: 128 samples of Fs/4 tone (0.25 cyc/samp) + 16-sample zero guard transmitted before each OFDM frame
-- **RX**: While in SEEKPLCP state, a two-stage autocorrelation detects the tone and estimates CFO.
+- **RX**: While the channel is idle, a two-stage autocorrelation detects the tone and estimates CFO.
   Detection arms when the metric crosses the threshold, then waits for window power to stop
   rising (tone fully in the window) before estimating; estimating at the first crossing used
   only ~10% tone and was off by kHz:
@@ -115,7 +119,13 @@ The tone is offset from DC to avoid carrier leakage in the AD9361 direct-convers
   - At f_tone=0.25, both `0.25*4=1` and `0.25*64=16` are integers, so the tone
     frequency vanishes from the phase estimate — the estimator outputs true CFO directly
 - **Detection threshold**: Normalized autocorrelation metric `|R|/(P/2)` >= 0.85
-- **Correction**: CW-tone CFO pre-sets the liquid-dsp NCO. The reference oscillator (`pluto_apply_pss_xo_correction`) is tuned only from CRC-valid frames: the end-of-frame NCO CFO, averaged over 8 frames (`ofdm_rx_accumulate_xo_cfo`). Each node applies half the measured CFO.
+- **Validation**: because the estimate steers the receiver, a detection is only reported after the
+  sliding sums are recomputed exactly from the buffer and the lag-64 correlation is coherent too
+  (>= 0.70), i.e. the tone spans the whole window. A dip back under the threshold while the tone
+  is still entering just disarms the detector
+- **Gate** (`do_ofdm_rx_batch`): liquid-dsp's frame synchronizer (an FFT every 32 samples while searching) only runs after a tone has been detected. The gate closes when the frame ends, or after 512 samples if no preamble follows the tone. While idle only the tone correlator runs. A frame whose tone is missed is lost; the tone is detectable below the SNR the QPSK payload needs, and measured sensitivity is unchanged. Loopback mode (`--loopback-test`, `--pluto-test`) bypasses the gate because those frames carry no tone
+- **Wide capture**: once the gate opens, samples are de-rotated by the tone's CFO estimate before liquid-dsp sees them. liquid's own preamble detection only tolerates about ±12 kHz; with de-rotation frames decode across the tone's ±175 kHz range (±190 ppm at 915 MHz, ±70 ppm at 2.4 GHz), so nodes with poor crystals can hear each other and then converge
+- **Correction**: The reference oscillator (`pluto_apply_pss_xo_correction`) is tuned only from CRC-valid frames: the CW-tone estimate plus liquid's end-of-frame NCO residual, averaged over 8 frames (`ofdm_rx_accumulate_xo_cfo`). Each node applies half the measured CFO. Estimates beyond ±0.125 cycles/sample are rejected
 - **Reference tuning**: AD936x DCXO (`dcxo_tune_coarse`/`dcxo_tune_fine`) when the chip drives a crystal, which moves LO and sample clock together. Stock PlutoSDR uses an external TCXO (`adi,xo-disable-use-ext-refclk-enable`), where the driver rejects DCXO writes with -ENODEV; Charon then falls back to `xo_correction`, which recomputes the LO and BBPLL dividers. The DCXO loop caps each step at 0.25 ppm, flips its sign if the CFO keeps growing, and halves its step size on overshoot
 - **Cost**: ~4 multiply-adds per sample
 - **Over-the-air frame**: `[CW tone 128 samples] [guard 16 zeros] [OFDM PLCP + data]`
@@ -125,7 +135,7 @@ The tone is offset from DC to avoid carrier leakage in the AD9361 direct-convers
 `main_loop()` implements CSMA with listen-before-talk:
 1. Call `pluto_receive()` continuously while channel is active (`OFDMFRAMESYNC_STATE_SEEKPLCP` not set), and while the frame in flight waits for its ACK (stops as soon as the ACK arrives)
 2. AGC is checked periodically (fast: 10 ms, slow: 1 s)
-3. After channel clears, retransmit the frame in flight if its ACK timed out (exponential backoff with randomness). Every transmission, the last retry included, gets the full ACK wait before the frame is given up
+3. After channel clears, retransmit the frame in flight if its ACK timed out. Each retry waits the ACK timeout plus a random backoff (`unicast_ack_timeout`): the window starts at the larger of 16 × `symbol_delay_timeout` and 4 × the frame's airtime and doubles per retry (up to 16×). Every transmission, the last retry included, gets the full ACK wait before the frame is given up
 4. Read a new frame from the TAP device only when nothing is in flight or queued (`tap_buffer` is never overwritten while a frame waits for the channel)
 5. Transmit after `symbol_delay_timeout` has elapsed
 6. Set `tx_retry` to `max_short_retrans` (<128 B frames) or `max_long_retrans` (>=128 B)
@@ -189,7 +199,6 @@ The tone is offset from DC to avoid carrier leakage in the AD9361 direct-convers
 | `PAYLOAD_LEN` | 1514 | Payload size used by tests and examples (bytes) |
 | `TAP_MTU` | 2342 | `ofdm0` MTU |
 | `MAX_FRAME_LEN` | `TAP_MTU + 18` | Largest Ethernet frame read from / written to `ofdm0` (MTU + header + VLAN tag) |
-| `RX_TIMEOUT` | 4096 | RX loop iterations before timeout |
 
 ## Critical Constraints (DO NOT)
 
@@ -206,7 +215,7 @@ cd tests && make check
 - Self-contained C tests using a minimal assert-based harness (`test_harness.h`)
 - Each test file `#include`s the `.c` under test directly, allowing access to `static` functions
 - No external dependencies beyond the standard library and `-lm`
-- Tests: `test_crc`, `test_tcp_subs`, `test_timers`, `test_cw_tone`, `test_cw_tone_channel`, `test_cw_cfo_detection`, `test_channel_model`, `test_ofdm` (needs liquid-dsp/fftw)
+- Tests: `test_crc`, `test_tcp_subs`, `test_timers`, `test_cw_tone`, `test_cw_tone_channel`, `test_cw_cfo_detection`, `test_channel_model`, `test_ofdm` (needs liquid-dsp/fftw; includes the over-the-air path: TX output played into the RX gate with CFO)
 - CI runs these first; build proceeds only if all pass
 
 ### RF channel simulator (`sim/`)
@@ -221,6 +230,7 @@ sim/netns_run.sh                             # same, rootless (user namespaces, 
   noise, path loss, multipath, phase noise, DC, IQ imbalance, LO leakage, interferers, AGC, ADC
 - Ground truth (true CFO/SFO/SNR, DCXO codes) in `sim/runs/<scenario>/gt.jsonl`
 - `--pluto-test` passes in the simulator with `node.0.self_isolation_db=50`
+- `wide_cfo` scenario: 40 ppm offset (36.6 kHz), link works from the first frame and the XO loop converges
 - See `sim/README.md` for config keys and model assumptions
 
 ### Example programs (`example/` directory)
@@ -250,7 +260,7 @@ sim/netns_run.sh                             # same, rootless (user namespaces, 
 
 ## Runtime Configuration
 
-All parameters stored in PlutoSDR u-boot environment (set via `fw_setenv` on-device, read via `fw_printenv` in `config.c`; `CHARON_ENV_FILE=<file>` reads `key=value` lines from a file instead). Unset or empty variables fall back to compiled-in defaults, as do timeouts <= 0 and `max_tcp_segs` < 1 (negative retry counts are clamped to 0):
+All parameters stored in PlutoSDR u-boot environment (set via `fw_setenv` on-device, read via `fw_printenv` in `config.c`; `CHARON_ENV_FILE=<file>` reads `key=value` lines from a file instead). Unset or empty variables fall back to compiled-in defaults, as do timeouts <= 0, `max_tcp_segs` < 1, `dcxo_ppb_per_lsb` = 0, a `sample_freq_hz` other than 1400000 and a `tx_output_power_minus_dbm` outside 0..89 (negative retry counts are clamped to 0):
 
 | Variable | Default | Purpose |
 |----------|---------|---------|

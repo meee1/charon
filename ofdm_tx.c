@@ -54,7 +54,6 @@ static ofdmflexframegen ofdm_fg;
 
 static timer_obj *timer1;
 static uint32_t out_pid;
-const uint32_t charon_ack_magic = CHARON_ACK_MAGIC;
 const int charon_added_length = 4 + sizeof(eth_hdr);//charon frame adds 1 eth_hdr to the batframe. 
                                         //then we add 4 pid bytes for detecting and dropping re-trans
 
@@ -109,9 +108,11 @@ void init_ofdm_tx() {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Returns the number of samples put on the air (0: nothing sent).
 int do_ofdm_tx( uint8_t *buffer, int len, int is_retrans, int do_dump_rx, int is_broadcast, uint8_t *dst_ofdm0_mac, uint32_t pid ) {
 
  long long elapsed;
+ int tx_samples = 0;
  charon_frame *charonframe = (charon_frame *) &ofdm_payload[0];  
  eth_hdr *ethhdr_charon = (eth_hdr *) &(charonframe->ethhdr_charon);
 
@@ -120,7 +121,7 @@ int do_ofdm_tx( uint8_t *buffer, int len, int is_retrans, int do_dump_rx, int is
  int tlen = len;
   tlen += charon_added_length; 
 
-  if( memcmp( dst_ofdm0_mac, ofdm0_mac, 6)==0) return 0; //don't send to ourself
+  if( !is_broadcast && memcmp( dst_ofdm0_mac, ofdm0_mac, 6)==0) return 0; //don't send to ourself
 
   //fill-in the charon portion of the frame
     //first 4 bytes are either pid  or ack magic
@@ -159,8 +160,8 @@ do_send:
     static float complex cw_buf[CW_TONE_TX_MAX_SAMPLES];
     int cw_len = 0;
     cw_tone_get_tx_samples(cw_buf, &cw_len);
-    fprintf(stderr, "\n[ofdm_tx] CW tone: cw_len=%d", cw_len);
     pluto_transmit(cw_buf, cw_len, 0, 0);
+    tx_samples = cw_len;
   }
 
   ofdmflexframegen_assemble(ofdm_fg, ofdm_header, ofdm_payload, tlen);
@@ -173,11 +174,12 @@ do_send:
 
     ofdm_last_symbol = ofdmflexframegen_write(ofdm_fg, ofdm_symbol_buffer, (OFDM_M+CP_LEN)*20 );
     pluto_transmit(ofdm_symbol_buffer, (OFDM_M+CP_LEN)*20, do_dump_rx, ofdm_last_symbol); 
+    tx_samples += (OFDM_M+CP_LEN)*20;
 
     if(ofdm_last_symbol) {
       elapsed = timer_elapsed_usec(timer1);
       fprintf(stderr, ", frame tx time: %lld usec", elapsed);
-      return 0;
+      return tx_samples;
     }
   }
 }

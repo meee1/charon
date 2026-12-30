@@ -51,10 +51,15 @@
 #define DEFAULT_SAMPLE_FREQ_HZ 1400000
 #define DEFAULT_RF_BANDWIDTH_HZ ((int)(DEFAULT_SAMPLE_FREQ_HZ * 1.3))
 #define DEFAULT_TX_OUTPUT_POWER -10
+#define MIN_TX_OUTPUT_POWER -89   //AD9361 TX hardwaregain range is -89.75..0 dB
 
 uint32_t usb_ip32;
 char usb_ip[16];
 static char cmd_str[128];
+
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#define TAP_MTU_STR STR(TAP_MTU)
 
 //define with fw_set_attr.  these values will be set/reset in init
 double ref_correction_ppm;
@@ -296,19 +301,42 @@ void read_config() {
   if( max_tcp_share_backoff < 0 ) max_tcp_share_backoff = 0;
   if( max_tcp_segs < 1 ) max_tcp_segs = DEFAULT_MAX_TCP_SEGS;   //a zero TCP window stalls every connection
 
+  //the AD9361 filter chain and the OFDM timing are built for one sample rate
+  if( sample_freq_hz != DEFAULT_SAMPLE_FREQ_HZ ) {
+    fprintf(stderr, "\nsample_freq_hz %lld is not supported.  using %d", sample_freq_hz, DEFAULT_SAMPLE_FREQ_HZ);
+    sample_freq_hz = DEFAULT_SAMPLE_FREQ_HZ;
+  }
+  //the DCXO loop divides by this
+  if( dcxo_ppb_per_lsb == 0.0 ) {
+    dcxo_ppb_per_lsb = DEFAULT_DCXO_PPB_PER_LSB;
+    fprintf(stderr, "\ndcxo_ppb_per_lsb must not be 0.  using default of %.3f", dcxo_ppb_per_lsb);
+  }
+  //TX gain the AD9361 accepts: a value outside it would be refused by the
+  //driver and leave the transmitter muted
+  if( tx_output_power_minus_dbm > 0 || tx_output_power_minus_dbm < MIN_TX_OUTPUT_POWER ) {
+    fprintf(stderr, "\ntx_output_power_minus_dbm must be 0..%d.  using default of %d dBm", -MIN_TX_OUTPUT_POWER, DEFAULT_TX_OUTPUT_POWER);
+    tx_output_power_minus_dbm = DEFAULT_TX_OUTPUT_POWER;
+  }
+
   //pluto ip address for mesh-bridge (normally usb0)
   usb_ip32 = get_netif_ip("usb0", usb_ip);
   memset(cmd_str, 0x00, sizeof(cmd_str));
   if( read_fw_attr_value("ipaddr", cmd_str, 128) == 0) {  
-    inet_pton( AF_INET, cmd_str, &usb_ip32 ); 
-    fprintf(stderr, "\nfound ipaddr in u-boot environment");
+    uint32_t env_ip32;
+    if( inet_pton( AF_INET, cmd_str, &env_ip32 ) == 1 ) {
+      usb_ip32 = env_ip32;
+      fprintf(stderr, "\nfound ipaddr in u-boot environment");
+    }
+    else {
+      fprintf(stderr, "\nipaddr %s in u-boot environment is not an IPv4 address, ignoring", cmd_str);
+    }
   }
 
   sleep(1);
 
   if( init_tap_device() != 0) {
     fprintf(stderr, "\ncould not create the ofdm0 interface");
-    exit(0);
+    exit(1);
   }
 
   struct in_addr ia;
@@ -328,7 +356,7 @@ void read_config() {
   //has the disadvantage that the client will have to wait to discover other nodes in the network via ARP after the local ARP tables
   //expire.
   if(no_batman) {
-      system("/sbin/ip link set dev ofdm0 mtu 2342 up");
+      system("/sbin/ip link set dev ofdm0 mtu " TAP_MTU_STR " up");
   }
   else if(usb_batman_if==0) {
 
@@ -337,8 +365,8 @@ void read_config() {
       system("/sbin/ip link set down dev mesh-bridge");
       sleep(1);
 
-      system("/sbin/ifconfig ofdm0 0.0.0.0 mtu 2342");
-      system("/sbin/ifconfig usb0 0.0.0.0 mtu 2342");
+      system("/sbin/ifconfig ofdm0 0.0.0.0 mtu " TAP_MTU_STR);
+      system("/sbin/ifconfig usb0 0.0.0.0 mtu " TAP_MTU_STR);
 
       system("/usr/sbin/batctl if add ofdm0");
       system("/sbin/ip link set up dev ofdm0");
@@ -348,7 +376,7 @@ void read_config() {
       system("/sbin/ip link set dev usb0 master mesh-bridge");
       system("/sbin/ip link set dev bat0 master mesh-bridge");
 
-      system("/sbin/ifconfig mesh-bridge 0.0.0.0 mtu 2342");
+      system("/sbin/ifconfig mesh-bridge 0.0.0.0 mtu " TAP_MTU_STR);
 
       sleep(1);
       system("/sbin/ip link set up dev usb0");
@@ -367,8 +395,8 @@ void read_config() {
       system("/sbin/ip link set down dev mesh-bridge");
       sleep(1);
 
-      system("/sbin/ifconfig ofdm0 0.0.0.0 mtu 2342");
-      system("/sbin/ifconfig usb0 0.0.0.0 mtu 2342");
+      system("/sbin/ifconfig ofdm0 0.0.0.0 mtu " TAP_MTU_STR);
+      system("/sbin/ifconfig usb0 0.0.0.0 mtu " TAP_MTU_STR);
 
       system("/usr/sbin/batctl if add ofdm0");
       system("/sbin/ip link set up dev ofdm0");
@@ -379,7 +407,7 @@ void read_config() {
       system("/usr/sbin/brctl addif mesh-bridge ofdm0");
       system("/usr/sbin/brctl addif mesh-bridge usb0");
 
-      system("/sbin/ifconfig mesh-bridge 0.0.0.0 mtu 2342");
+      system("/sbin/ifconfig mesh-bridge 0.0.0.0 mtu " TAP_MTU_STR);
 
       sleep(1);
       system("/sbin/ip link set up dev usb0");

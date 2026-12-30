@@ -57,6 +57,13 @@ extern int got_ack_call_count;
 extern int lbt_backoff_call_count;
 extern int write_tap_dev_call_count;
 extern int write_tap_dev_last_len;
+extern uint8_t write_tap_dev_last_buf[];
+#define TX_CAPTURE_MAX 65536
+extern float complex tx_capture[];
+extern int tx_capture_len;
+extern int xo_correction_call_count;
+extern float xo_correction_last_cfo;
+void do_ofdm_rx_batch(float complex *samples, int n);
 
 void reset_shim_counters(void);
 
@@ -377,6 +384,151 @@ static void test_loopback_all_ones(void) {
 // main
 ///////////////////////////////////////////////////////////////////////////////
 
+///////////////////////////////////////////////////////////////////////////////
+// Over-the-air path: do_ofdm_tx() output played into do_ofdm_rx_batch() the
+// way pluto_receive() delivers it, with the CW-tone gate and CFO de-rotation
+// active (loopback mode off).
+///////////////////////////////////////////////////////////////////////////////
+
+#define AIR_LEAD   3000
+#define AIR_TAIL   3000
+#define AIR_BATCH  1024
+#define SAMPLE_RATE_HZ 1400000.0
+
+static const uint8_t air_mac_a[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+static const uint8_t air_mac_b[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x02};
+static float complex air_buf[AIR_LEAD + TX_CAPTURE_MAX + AIR_TAIL];
+static uint32_t air_noise_state = 12345;
+
+// small deterministic noise, about -50 dB below the signal
+static float air_noise(void) {
+    air_noise_state = air_noise_state * 1664525u + 1013904223u;
+    return ((float)(air_noise_state >> 8) / 8388608.0f - 1.0f) * 0.003f;
+}
+
+// Node A builds a frame for node B (left in tx_capture).
+static void air_tx(const uint8_t *payload, int len, uint32_t pid) {
+    memcpy(ofdm0_mac, air_mac_a, 6);
+    tx_capture_len = 0;
+    do_ofdm_tx((uint8_t *)payload, len, 0, 1, 0, (uint8_t *)air_mac_b, pid);
+}
+
+// Node B receives tx_capture[skip..] through a channel with the given CFO.
+static void air_rx(int skip, double cfo_hz) {
+    int n = 0, i;
+    double ph = 0.0, dph = 2.0 * M_PI * cfo_hz / SAMPLE_RATE_HZ;
+
+    memcpy(ofdm0_mac, air_mac_b, 6);
+    for (i = 0; i < AIR_LEAD + (tx_capture_len - skip) + AIR_TAIL; i++) {
+        float complex s = 0.0f;
+        if (i >= AIR_LEAD && i < AIR_LEAD + tx_capture_len - skip)
+            s = tx_capture[skip + i - AIR_LEAD];
+        air_buf[n++] = s * cexpf(_Complex_I * (float)ph) + air_noise() + _Complex_I * air_noise();
+        ph += dph;
+        if (ph > M_PI) ph -= 2.0 * M_PI;
+        if (ph < -M_PI) ph += 2.0 * M_PI;
+    }
+    for (i = 0; i < n; i += AIR_BATCH)
+        do_ofdm_rx_batch(&air_buf[i], (n - i > AIR_BATCH) ? AIR_BATCH : (n - i));
+}
+
+static void air_setup(void) {
+    reset_shim_counters();
+    ofdm_rx_set_loopback(0);
+    ofdm_rx_reset();
+}
+
+static void air_payload(uint8_t *payload, int len) {
+    int i;
+    for (i = 0; i < len; i++) payload[i] = (uint8_t)(i * 7 + 3);
+}
+
+static void test_air_frame_delivered(void) {
+    TEST_BEGIN("air: frame with CW tone is delivered and ACKed");
+    uint8_t payload[300];
+    air_payload(payload, sizeof(payload));
+    air_setup();
+    air_tx(payload, sizeof(payload), 0x1001);
+    air_rx(0, 0.0);
+    TEST_ASSERT_MSG(write_tap_dev_call_count == 1, "frame should reach the TAP device once");
+    TEST_ASSERT(write_tap_dev_last_len == (int)sizeof(payload));
+    TEST_ASSERT(memcmp(write_tap_dev_last_buf, payload, sizeof(payload)) == 0);
+    TEST_ASSERT_MSG(send_ack_call_count == 1, "unicast frame should be ACKed");
+    TEST_ASSERT_MSG(ofdm_rx_state() == OFDMFRAMESYNC_STATE_SEEKPLCP, "receiver idle after the frame");
+    TEST_PASS();
+}
+
+static void test_air_wide_cfo(void) {
+    TEST_BEGIN("air: frames are delivered across the CW tone's CFO capture range");
+    static const double cfos[] = { 8000.0, -20000.0, 45000.0, -90000.0, 150000.0 };
+    uint8_t payload[300];
+    unsigned int c;
+    air_payload(payload, sizeof(payload));
+    for (c = 0; c < sizeof(cfos) / sizeof(cfos[0]); c++) {
+        air_setup();
+        air_tx(payload, sizeof(payload), 0x2000 + c);
+        air_rx(0, cfos[c]);
+        TEST_ASSERT_MSG(write_tap_dev_call_count == 1, "frame should be delivered at this CFO");
+        TEST_ASSERT(memcmp(write_tap_dev_last_buf, payload, sizeof(payload)) == 0);
+    }
+    TEST_PASS();
+}
+
+static void test_air_gate_needs_cw_tone(void) {
+    TEST_BEGIN("air: without a CW tone the frame synchronizer is not run");
+    uint8_t payload[300];
+    air_payload(payload, sizeof(payload));
+    air_setup();
+    air_tx(payload, sizeof(payload), 0x3001);
+    air_rx(128 + 16, 0.0);   // skip the tone and its guard
+    TEST_ASSERT_MSG(write_tap_dev_call_count == 0, "frame without tone must not be decoded");
+    TEST_ASSERT(ofdm_rx_state() == OFDMFRAMESYNC_STATE_SEEKPLCP);
+    TEST_PASS();
+}
+
+static void test_air_gate_rearms(void) {
+    TEST_BEGIN("air: gate re-arms after a tone with no frame, and between frames");
+    uint8_t payload[300];
+    int full_len, f;
+    air_payload(payload, sizeof(payload));
+    air_setup();
+    air_tx(payload, sizeof(payload), 0x4001);
+    full_len = tx_capture_len;
+
+    tx_capture_len = 128 + 16;   // lone tone: gate opens, then times out
+    air_rx(0, 0.0);
+    TEST_ASSERT(write_tap_dev_call_count == 0);
+
+    tx_capture_len = full_len;   // three frames back to back, no reset in between
+    for (f = 0; f < 3; f++)
+        air_rx(0, 0.0);
+    TEST_ASSERT_MSG(write_tap_dev_call_count == 3, "every later frame should be delivered");
+    TEST_PASS();
+}
+
+static void test_air_xo_cfo_report(void) {
+    TEST_BEGIN("air: XO loop gets the full CFO (CW estimate + residual)");
+    static const double cfos[] = { 3000.0, -40000.0 };
+    uint8_t payload[100];
+    unsigned int c;
+    int f;
+    air_payload(payload, sizeof(payload));
+    for (c = 0; c < sizeof(cfos) / sizeof(cfos[0]); c++) {
+        air_setup();
+        // Corrections average 8 good frames (XO_CFO_AVG_FRAMES) and the count
+        // carries over from earlier tests: after 16 frames the last
+        // correction is an average over this CFO only.
+        for (f = 0; f < 16; f++) {
+            air_tx(payload, sizeof(payload), 0x5000 + 16 * c + f);
+            air_rx(0, cfos[c]);
+        }
+        TEST_ASSERT_MSG(xo_correction_call_count == 2, "one averaged XO correction per 8 good frames");
+        TEST_ASSERT_MSG(fabs(xo_correction_last_cfo * SAMPLE_RATE_HZ - cfos[c]) < 100.0,
+                        "reported CFO should be within 100 Hz of the true CFO");
+    }
+    TEST_PASS();
+}
+
 int main(void) {
     fprintf(stderr, "=== OFDM TX/RX Unit Tests ===\n");
     fprintf(stderr, "Subcarriers: %d, Modulation: QPSK, CRC: CRC-32\n", OFDM_M);
@@ -415,6 +567,13 @@ int main(void) {
     RUN_TEST(test_loopback_sequential_frames);
     RUN_TEST(test_loopback_all_zeros);
     RUN_TEST(test_loopback_all_ones);
+
+    // Over-the-air path (CW-tone gate, CFO de-rotation)
+    RUN_TEST(test_air_frame_delivered);
+    RUN_TEST(test_air_wide_cfo);
+    RUN_TEST(test_air_gate_needs_cw_tone);
+    RUN_TEST(test_air_gate_rearms);
+    RUN_TEST(test_air_xo_cfo_report);
 
     TEST_SUMMARY();
     return TEST_EXIT_CODE();

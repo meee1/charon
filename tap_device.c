@@ -54,7 +54,7 @@ const uint8_t mac_all_zero[6]={0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 const uint8_t mac_all_one[6]={0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
 uint8_t ofdm0_mac[6];
-static uint8_t tap_mac_a[18];
+static char tap_mac_a[18];
 
 /////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////
@@ -63,7 +63,7 @@ void tap_mac_from_ip(uint32_t ip32, char *mac_a) {
   srandom(ip32);  //always the same mac for a given IP. keeps the mesh from getting behind too much when a 
                   //client comes back up after re-start.
   sprintf(mac_a, "%02x:%02x:%02x:%02x:%02x:%02x",
-      (uint8_t) ((random()%255)&0xfc),
+      (uint8_t) (((random()%255)&0xfc)|0x02),  //unicast, locally administered
       (uint8_t) (random()%255),
       (uint8_t) (random()%255),
       (uint8_t) (random()%255),
@@ -89,7 +89,6 @@ static void parse_mac(const char *mac_a, uint8_t *mac) {
 /////////////////////////////////////////////////////////////////////////////////////
 int init_tap_device(void) {
 	int ret;
-	char *hwaddr;
 
 	ret = 0;
   fprintf(stderr, "\ntuntap init");
@@ -171,7 +170,7 @@ int setNonblocking(int fd)
 
 /////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////
-int read_tap_dev(char *buffer, int max_len, char *dst_mac, char *is_broadcast) {
+int read_tap_dev(uint8_t *buffer, int max_len, uint8_t *dst_mac, uint8_t *is_broadcast) {
 
  int nbytes;
  int new_len;
@@ -185,7 +184,7 @@ int read_tap_dev(char *buffer, int max_len, char *dst_mac, char *is_broadcast) {
 
 #ifdef CHARON_SIM
  if(sim_traffic_enabled())
-   return sim_traffic_read((uint8_t *)buffer, max_len, (uint8_t *)dst_mac, (uint8_t *)is_broadcast);
+   return sim_traffic_read(buffer, max_len, dst_mac, is_broadcast);
 #endif
 
  nbytes = read(dev->tun_fd, buffer, max_len);
@@ -228,7 +227,7 @@ int read_tap_dev(char *buffer, int max_len, char *dst_mac, char *is_broadcast) {
             //fprintf(stderr,"\nbat_unicast, try tcp_sub");
             eth_hdr *ethhdr = (eth_hdr *) &(batucast->ethhdr);
             if( htons(ethhdr->eth_type)==ETH_IP_TYPE) {
-              new_len = do_tcp_subs((char *)ethhdr, nbytes - (int)(sizeof(batman_unicast)+sizeof(eth_hdr)));
+              new_len = do_tcp_subs((uint8_t *)ethhdr, nbytes - (int)(sizeof(batman_unicast)+sizeof(eth_hdr)));
               if(new_len > 0) nbytes = new_len + sizeof(batman_unicast)+sizeof(eth_hdr); 
             }
           }
@@ -257,7 +256,7 @@ int read_tap_dev(char *buffer, int max_len, char *dst_mac, char *is_broadcast) {
 }
 /////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////
-int write_tap_dev(char *buffer, int len) {
+int write_tap_dev(uint8_t *buffer, int len) {
  int i;
  int new_len;
 
@@ -273,7 +272,7 @@ int write_tap_dev(char *buffer, int len) {
 
 #ifdef CHARON_SIM
  if(sim_traffic_enabled())
-   return sim_traffic_write((const uint8_t *)buffer, len);
+   return sim_traffic_write(buffer, len);
 #endif
 
   uint16_t frame_type  = htons(ethhdr->eth_type);
@@ -294,7 +293,7 @@ int write_tap_dev(char *buffer, int len) {
          //fprintf(stderr,"\nbat_unicast, try tcp_sub");
          eth_hdr *ethhdr = (eth_hdr *) &(batucast->ethhdr);
          if( htons(ethhdr->eth_type)==ETH_IP_TYPE) {
-           new_len = do_tcp_subs((char *)ethhdr, len - (int)(sizeof(batman_unicast)+sizeof(eth_hdr)));
+           new_len = do_tcp_subs((uint8_t *)ethhdr, len - (int)(sizeof(batman_unicast)+sizeof(eth_hdr)));
            if(new_len > 0) len = new_len + sizeof(batman_unicast)+sizeof(eth_hdr); 
          }
        }

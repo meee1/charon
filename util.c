@@ -43,13 +43,9 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////
 uint32_t get_netif_ip(char *if_name, char *ip_a) {
 
-uint32_t ip_addr;
 struct ifaddrs *ifaddr;
 struct ifaddrs *ifa;
-struct sockaddr_in *sa;
-int family;
-int s;
-char host[1024];
+char host[NI_MAXHOST];
 struct in_addr addr;
 
   if (getifaddrs(&ifaddr) == -1) {
@@ -61,25 +57,15 @@ struct in_addr addr;
   for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
     if (ifa->ifa_addr == NULL) continue;  
 
-    s=getnameinfo(ifa->ifa_addr,sizeof(struct sockaddr_in),host, NI_MAXHOST, NULL, 0, NI_NUMERICHOST);
-      if (ifa==NULL) {
-        return 0xffffffff;
-      }
-
     if((strcmp(ifa->ifa_name,if_name)==0)&&(ifa->ifa_addr->sa_family==AF_INET)) {
+      if( getnameinfo(ifa->ifa_addr,sizeof(struct sockaddr_in),host, NI_MAXHOST, NULL, 0, NI_NUMERICHOST) != 0 ) continue;
       //printf("\tInterface : <%s>\n",ifa->ifa_name );
       //printf("\t  Address : <%s>\n", host); 
       strncpy(ip_a, host, INET_ADDRSTRLEN-1);
       ip_a[INET_ADDRSTRLEN-1] = '\0';
       inet_aton(host, &addr);
-
-      //sa = (struct sockaddr_in *) ifa->ifa_addr;
-      //if(sa!=NULL) {
-      //  memcpy( &ip_addr, &sa->sin_addr, 4);
-      //  freeifaddrs(ifaddr);
-        //return htonl(ip_addr);
-        return (uint32_t) addr.s_addr; 
-      //}
+      freeifaddrs(ifaddr);
+      return (uint32_t) addr.s_addr; 
     }
   }
 

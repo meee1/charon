@@ -233,27 +233,6 @@ static void test_tcp_subs_window_size_rewritten(void)
     TEST_PASS();
 }
 
-static void test_tcp_subs_checksums_recalculated(void)
-{
-    TEST_BEGIN("do_tcp_subs: IP and TCP checksums are recalculated");
-    uint8_t buf[256];
-    build_tcp_syn_frame(buf, sizeof(buf), 8960, 0);
-
-    eth_frame *ef = (eth_frame *)buf;
-    tcp_hdr *tcp = (tcp_hdr *)&ef->ip_proto_payload;
-
-    // Set checksums to known bad values
-    ef->iphdr.chksum = 0xFFFF;
-    tcp->chksum = 0xFFFF;
-
-    do_tcp_subs(buf, sizeof(buf));
-
-    // After rewrite, checksums should have been recalculated (not 0xFFFF)
-    TEST_ASSERT_MSG(ef->iphdr.chksum != 0xFFFF, "IP checksum should be recalculated");
-    TEST_ASSERT_MSG(tcp->chksum != 0xFFFF, "TCP checksum should be recalculated");
-    TEST_PASS();
-}
-
 static void test_tcp_subs_non_syn_only_window(void)
 {
     TEST_BEGIN("do_tcp_subs: non-SYN TCP frame only gets window rewritten");
@@ -531,8 +510,9 @@ static void test_linux_syn_options_preserved(void)
     TEST_BEGIN("do_tcp_subs: Linux SYN keeps SACK/TS intact, lowers MSS, NOPs WS");
     uint8_t buf[256];
     int len = build_linux_syn(buf, 2302);
-    TEST_ASSERT(do_tcp_subs(buf, len) == len);
     tcp_hdr *tcp = (tcp_hdr *)&((eth_frame *)buf)->ip_proto_payload;
+    tcp->chksum = htons(ref_tcp_checksum(buf));          // as sent by the host
+    TEST_ASSERT(do_tcp_subs(buf, len) == len);
     uint8_t *o = tcp->payload;
     TEST_ASSERT(o[0] == 2 && o[1] == 4 && ((o[2] << 8) | o[3]) == 1460);
     TEST_ASSERT(o[4] == 4 && o[5] == 2);
@@ -540,6 +520,25 @@ static void test_linux_syn_options_preserved(void)
     TEST_ASSERT(o[6] == 8 && o[7] == 10 && o[8] == 0xa7 && o[9] == 0x48 && o[10] == 0x5d && o[11] == 0xe4);
     TEST_ASSERT(o[16] == TCP_OPT_NOOP);
     TEST_ASSERT(o[17] == TCP_OPT_NOOP && o[18] == TCP_OPT_NOOP && o[19] == TCP_OPT_NOOP);
+    TEST_ASSERT(ntohs(tcp->chksum) == ref_tcp_checksum(buf));
+    TEST_PASS();
+}
+
+static void test_corrupt_segment_stays_invalid(void)
+{
+    TEST_BEGIN("do_tcp_subs: checksum is adjusted, not recomputed (corruption stays detectable)");
+    uint8_t buf[256];
+    int len = build_linux_syn(buf, 2302);
+    eth_frame *ef = (eth_frame *)buf;
+    tcp_hdr *tcp = (tcp_hdr *)&ef->ip_proto_payload;
+    tcp->chksum = htons(ref_tcp_checksum(buf));
+    ef->iphdr.chksum = 0x1234;
+    tcp->payload[9] ^= 0x40;                             // bit flip before the frame reached us
+    TEST_ASSERT(do_tcp_subs(buf, len) == len);
+    TEST_ASSERT(((tcp->payload[2] << 8) | tcp->payload[3]) == 1460);   // still rewritten
+    TEST_ASSERT_MSG(ntohs(tcp->chksum) != ref_tcp_checksum(buf), "a corrupted segment must not get a valid checksum");
+    TEST_ASSERT_MSG(ef->iphdr.chksum == 0x1234, "IP header is not touched");
+    tcp->payload[9] ^= 0x40;                             // undo the flip: checksum matches again
     TEST_ASSERT(ntohs(tcp->chksum) == ref_tcp_checksum(buf));
     TEST_PASS();
 }
@@ -599,6 +598,7 @@ static void test_odd_length_checksum_no_overrun(void)
     len = 14 + 47;
     memcpy(tcp->payload, "abcdefg", 7);
     buf[len] = 0x5a;                                     // canary right after the frame
+    tcp->chksum = htons(ref_tcp_checksum(buf));          // as sent by the host
     TEST_ASSERT(do_tcp_subs(buf, len) == len);
     TEST_ASSERT(buf[len] == 0x5a);
     TEST_ASSERT(ntohs(tcp->chksum) == ref_tcp_checksum(buf));
@@ -630,7 +630,6 @@ int main(void)
     RUN_TEST(test_tcp_subs_syn_rewrites_mss);
     RUN_TEST(test_tcp_subs_syn_removes_window_scaling);
     RUN_TEST(test_tcp_subs_window_size_rewritten);
-    RUN_TEST(test_tcp_subs_checksums_recalculated);
     RUN_TEST(test_tcp_subs_non_syn_only_window);
     RUN_TEST(test_tcp_subs_synack_rewrites_mss);
     RUN_TEST(test_tcp_subs_opt_end_terminates);
@@ -641,6 +640,7 @@ int main(void)
     RUN_TEST(test_tcpchksum_called_for_complete_frame);
 
     RUN_TEST(test_linux_syn_options_preserved);
+    RUN_TEST(test_corrupt_segment_stays_invalid);
     RUN_TEST(test_small_mss_not_raised);
     RUN_TEST(test_bad_ip_length_ignored);
     RUN_TEST(test_fragment_and_ip_options_ignored);

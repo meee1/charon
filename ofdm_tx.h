@@ -5,4 +5,3 @@ int ofdm_get_sample_count(int payload_len);
 int ofdm_tx_loopback(uint8_t *payload,int len);
 int ofdm_tx_loopback_rf(uint8_t *payload,int len);
 extern const int charon_added_length;
-extern const uint32_t charon_ack_magic;

@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "tcp_subs.h"
 #include "ethernet.h"
 #include "charon.h"
@@ -108,6 +109,20 @@ uint16_t icmpchksum(uint8_t *framebuffer)
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////////////////
+// Incremental checksum update (RFC 1624): fold the change of one 16-bit word
+// into an existing checksum.  All three values are in host byte order.
+static uint16_t chksum_update(uint16_t chksum, uint16_t old_word, uint16_t new_word)
+{
+  uint32_t sum = (uint16_t)~chksum;
+  sum += (uint16_t)~old_word;
+  sum += new_word;
+  sum = (sum & 0xffff) + (sum >> 16);
+  sum = (sum & 0xffff) + (sum >> 16);
+  return (uint16_t)~sum;
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////////////////////////
 // Walk the SYN's TCP options: lower the MSS to mss_sub_size and NOP out
 // window scaling.  Each option is kind,len,body except END and NOP; a
 // malformed length stops the walk without touching anything further.
@@ -151,9 +166,15 @@ static void sub_mss(uint16_t mss_sub_size, uint8_t *opt, int options_len)
 // TCP header fields don't fit inside it, IPv4 headers with options, and
 // fragments are passed through untouched (returns 0).  Otherwise returns the
 // frame length implied by the IP total length (<= frame_len).
+//
+// Only the TCP header is rewritten, and the TCP checksum is adjusted for
+// exactly the words that changed rather than recomputed: a segment that
+// arrived corrupted keeps a checksum that doesn't match, so the receiving
+// host still rejects it.  The IP header isn't touched.
 int do_tcp_subs(uint8_t *eth_frame_buffer, int frame_len) {
 
-  int8_t recalc_chksum=0;
+  uint8_t old_hdr[60];   //largest TCP header
+  int i;
 
   eth_frame *ethframe = (eth_frame *) eth_frame_buffer;
   eth_hdr *ethhdr = (eth_hdr *) &(ethframe->ethhdr);
@@ -178,26 +199,25 @@ int do_tcp_subs(uint8_t *eth_frame_buffer, int frame_len) {
     return 0;
   }
 
+  uint8_t *tcp_bytes = (uint8_t *) tcp;
+  memcpy(old_hdr, tcp_bytes, tcp_len);
+
   if ( (tcp->tcp_flags == TCP_SYN || tcp->tcp_flags == (TCP_SYN | TCP_ACK)) ) {
     sub_mss(TCP_MSS_SIZE, tcp->payload, tcp_len - (int)sizeof(tcp_hdr));
-    recalc_chksum=1;
   }
 
   //pretty much no chance buffers will be a problem for the remotes, so re-write a constant window that is reasonable for bandwidth-limited wireless system
-  if ( ip->proto==IP_PROTO_TCP ) {
-    tcp->win_size = htons( max_tcp_segs * TCP_MSS_SIZE ); 
-    recalc_chksum=1;
+  tcp->win_size = htons( max_tcp_segs * TCP_MSS_SIZE ); 
+
+  //the TCP header is a whole number of 16-bit words starting on a word boundary
+  uint16_t chksum = htons(tcp->chksum);
+  for (i = 0; i + 1 < tcp_len; i += 2) {
+    uint16_t old_word = (uint16_t)((old_hdr[i] << 8) | old_hdr[i + 1]);
+    uint16_t new_word = (uint16_t)((tcp_bytes[i] << 8) | tcp_bytes[i + 1]);
+    if (old_word != new_word)
+      chksum = chksum_update(chksum, old_word, new_word);
   }
+  tcp->chksum = htons(chksum);
 
-  if ( ip->proto==IP_PROTO_TCP && recalc_chksum) {
-    tcp->chksum = 0;
-    tcp->chksum = ~tcpchksum(eth_frame_buffer);
-    ip->chksum = 0;
-    ip->chksum = ~ipchksum( (void *) ip );
-
-    return htons(ip->len) + sizeof(eth_hdr);
-  }
-
-
-  return 0;
+  return htons(ip->len) + sizeof(eth_hdr);
 }
