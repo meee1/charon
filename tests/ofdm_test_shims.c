@@ -36,8 +36,17 @@ int pluto_transmit_call_count = 0;
 int pluto_transmit_last_is_last = 0;
 int pluto_transmit_total_samples = 0;
 
+// Everything "transmitted" is kept so tests can play it back into the receiver.
+#define TX_CAPTURE_MAX 65536
+float complex tx_capture[TX_CAPTURE_MAX];
+int tx_capture_len = 0;
+
 int pluto_transmit(float complex *buffer, int len, int do_dump_rx, int is_last) {
-    (void)buffer; (void)do_dump_rx;
+    (void)do_dump_rx;
+    if (tx_capture_len + len <= TX_CAPTURE_MAX) {
+        memcpy(&tx_capture[tx_capture_len], buffer, len * sizeof(float complex));
+        tx_capture_len += len;
+    }
     pluto_transmit_call_count++;
     pluto_transmit_total_samples += len;
     pluto_transmit_last_is_last = is_last;
@@ -55,8 +64,12 @@ void pluto_bump_agc_up(int delta) { (void)delta; }
 void pluto_bump_agc_down(int delta) { (void)delta; }
 long long pluto_get_in_rssi(void) { return -60; }
 void pluto_set_in_gain_auto_fast(void) {}
+int xo_correction_call_count = 0;
+float xo_correction_last_cfo = 0.0f;
+
 void pluto_apply_pss_xo_correction(float cfo_cycles_per_sample) {
-    (void)cfo_cycles_per_sample;
+    xo_correction_call_count++;
+    xo_correction_last_cfo = cfo_cycles_per_sample;
 }
 long long pluto_get_xo_correction(void) { return 40000000LL; }
 void pluto_set_xo_correction(long long xo_hz) { (void)xo_hz; }
@@ -65,7 +78,6 @@ void pluto_init_xo_correction(void) {}
 long long current_sample_freq = 1400000;
 long long current_rx_freq = 915000000;
 long long pluto_current_gain = 40;
-int rx_timeout = 4096;
 
 ///////////////////////////////////////////////////////////////////////////////
 // charon.h stubs
@@ -90,9 +102,9 @@ uint8_t mac_to_ack[6] = {0};
 
 int write_tap_dev_call_count = 0;
 int write_tap_dev_last_len = 0;
-static char write_tap_dev_last_buf[2346];
+uint8_t write_tap_dev_last_buf[2400];
 
-int write_tap_dev(char *buffer, int len) {
+int write_tap_dev(uint8_t *buffer, int len) {
     write_tap_dev_call_count++;
     write_tap_dev_last_len = len;
     if (len > 0 && len <= (int)sizeof(write_tap_dev_last_buf))
@@ -100,7 +112,7 @@ int write_tap_dev(char *buffer, int len) {
     return len;
 }
 
-int read_tap_dev(char *buffer, int max_len, char *dst_mac, char *is_broadcast) {
+int read_tap_dev(uint8_t *buffer, int max_len, uint8_t *dst_mac, uint8_t *is_broadcast) {
     (void)buffer; (void)max_len; (void)dst_mac; (void)is_broadcast;
     return 0;
 }
@@ -164,6 +176,8 @@ void reset_shim_counters(void) {
     pluto_transmit_call_count = 0;
     pluto_transmit_last_is_last = 0;
     pluto_transmit_total_samples = 0;
+    tx_capture_len = 0;
+    xo_correction_call_count = 0;
     send_ack_call_count = 0;
     got_ack_call_count = 0;
     lbt_backoff_call_count = 0;

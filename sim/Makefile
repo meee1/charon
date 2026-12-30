@@ -11,11 +11,7 @@ CC      ?= gcc
 OUT     := build
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=gnu99 -DCHARON_SIM -I.. -I../third_party/libtuntap -Iinclude -MMD -MP
-WARN    := -Wall -Wno-unused-result -Wno-pointer-sign -Wno-unused-variable \
-           -Wno-unused-but-set-variable -Wno-format-overflow -Wno-stringop-truncation \
-           -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-discarded-qualifiers \
-           -Wno-implicit-function-declaration -Wno-format-truncation -Wno-unused-function \
-           -Wno-unused-label -Wno-sizeof-pointer-memaccess -Wno-maybe-uninitialized
+WARN    := -Wall -Wno-unused-result
 LDLIBS  := -lliquid -lfftw3f -lzmq -lm
 
 CHARON_SRC := ../charon.c ../config.c ../crc.c ../cw_tone.c ../ofdm_rx.c ../ofdm_tx.c \

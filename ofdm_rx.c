@@ -52,8 +52,6 @@ static void * userdata;            // user-defined data
 
 static ofdmflexframesync fs;
 
-int did_rx_ok;
-
 
 static long long time_start;
 static long long time_secs;
@@ -69,8 +67,6 @@ static long long kbit_count;
 static long long drate;
 static long long drate_bps;
 
-static float last_good_nco_freq;
-
 static int total_good_frames=0;
 static int total_bad_frames=0;
 static int64_t total_bytes=0;
@@ -79,8 +75,6 @@ static struct ofdmflexframesync_s *_q;
 static struct ofdmframesync_s *_qq;
 static uint8_t frame_buffer[MAX_FRAME_LEN];
 static int frame_len;
-
-//static nco_crcf ofdm_nco;
 
 static uint32_t in_pid;
 static uint8_t ack_mac[6];
@@ -104,8 +98,32 @@ void ofdm_rx_set_loopback(int enable) {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// CW-tone gate (see do_ofdm_rx_batch).
+#define RX_GATE_TIMEOUT 512   // samples to wait for the PLCP preamble after a CW tone
+#define RX_GATE_CHUNK   64    // samples fed to the frame synchronizer between gate checks
+
+static int   rx_gate_open;          // CW tone seen: samples are de-rotated and fed to framesync
+static int   rx_gate_frame;         // framesync found the preamble since the gate opened
+static int   rx_gate_count;         // samples fed while still waiting for the preamble
+static float rx_cw_cfo;             // CW-tone CFO the open gate de-rotates by (cycles/sample)
+static float complex rx_derot;      // de-rotation phasor
+static float complex rx_derot_step; // per-sample phasor increment
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Close the gate and go back to hunting for a CW tone.
+static void rx_gate_close(void) {
+  rx_gate_open = 0;
+  rx_gate_frame = 0;
+  rx_gate_count = 0;
+  cw_tone_reset();
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 void ofdm_rx_reset(void) {
   ofdmflexframesync_reset(fs);
+  rx_gate_close();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -124,12 +142,12 @@ int ofdm_rx_state() {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 // XO (DCXO / xo_correction) tuning from CRC-valid frames.
 //
-// At the end of a frame liquid's nco_rx holds the frame's absolute CFO:
-// the S0 stage re-estimates it from the preamble (overwriting any CW-tone
-// pre-set) and pilot tracking refines it over the payload.  Taking it only
-// from CRC-valid frames means a false CW-tone detection or a corrupt frame
-// can never steer the XO, and averaging XO_CFO_AVG_FRAMES of them keeps
-// the number of XO writes (each a PLL re-lock) low.
+// The frame's CFO is the CW-tone estimate the samples were de-rotated by
+// plus the residual liquid's nco_rx holds at the end of the frame (S0
+// estimate from the preamble, refined by pilot tracking over the payload).
+// Taking it only from CRC-valid frames means a false CW-tone detection or a
+// corrupt frame can never steer the XO, and averaging XO_CFO_AVG_FRAMES of
+// them keeps the number of XO writes (each a PLL re-lock) low.
 //
 // The averaged correction is applied after the frame completes (or when
 // the stream is idle) so the PLL re-lock doesn't disrupt the IQ stream.
@@ -143,7 +161,7 @@ static int    pending_xo_valid = 0;
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 static void ofdm_rx_accumulate_xo_cfo(void) {
-  float cfo = nco_crcf_get_frequency(_qq->nco_rx) / (2.0f * (float)M_PI);   // cycles/sample
+  float cfo = rx_cw_cfo + nco_crcf_get_frequency(_qq->nco_rx) / (2.0f * (float)M_PI);   // cycles/sample
 
   xo_cfo_sum += cfo;
   if (++xo_cfo_count < XO_CFO_AVG_FRAMES)
@@ -199,7 +217,9 @@ is_ack=0;
 is_accept=0;
 
   if(data_rate_kbps==0) {
-    data_rate_kbps = (((sample_freq_hz / DECIMATE_INTERPOLATE_FACTOR)/(OFDM_M+CP_LEN+TAPER_LEN)) * (92*_stats.mod_bps)) /1e3; //92 assumes 128-subcarriers with 92 being data
+    unsigned int sc, n_data = 0;
+    for(sc = 0; sc < M; sc++) if( p[sc] == OFDMFRAME_SCTYPE_DATA ) n_data++;
+    data_rate_kbps = (((sample_freq_hz / DECIMATE_INTERPOLATE_FACTOR)/(OFDM_M+CP_LEN)) * (n_data*_stats.mod_bps)) /1e3;
     data_rate_kbps *= (64.0/72.0);   //adjust for FEC coding rate: SECDED (64/72), inner FEC is NONE (rate 1.0)
   }
 
@@ -325,7 +345,6 @@ is_accept=0;
 
     //we didn't transmit this and it is an ack frame,  cancel tx retries
     if( is_ack ) {
-      last_good_nco_freq = nco_crcf_get_frequency(_qq->nco_rx);
       fprintf(stderr, "\nRF_IN-> GOT ACK, %02x:%02x:%02x:%02x:%02x:%02x",
           rec_ack[0],
           rec_ack[1],
@@ -343,7 +362,6 @@ is_accept=0;
       //broadcasts are repeated bcast_retrans times, so dedup them too (no ACK)
       if( is_dup(in_pid) ) {
         fprintf(stderr, "\nRF_IN->dropping duplicate.%s gain: %lld", is_broadcast ? "" : "  sending ACK,", rx_gain);
-        last_good_nco_freq = nco_crcf_get_frequency(_qq->nco_rx);
         if(!is_broadcast) do_send_ack(ack_mac);
         return 0;
       }
@@ -354,13 +372,10 @@ is_accept=0;
       if( write_tap_dev(frame_buffer, frame_len) == frame_len) {
         fprintf(stderr, "\nRF_IN->TAPDEV_OUT_, len=%d, rssi: %3.1f dBm, rx EVM %3.1f dB, in-gain: %lld dB, d-rate %d Kbps, ", frame_len, rssi_dbm, _stats.evm, rx_gain, data_rate_kbps);
         fprintf(stderr,"#sub-carriers=%d, mod: %s", OFDM_M, modulation_types[_stats.mod_scheme].name);
-        last_good_nco_freq = nco_crcf_get_frequency(_qq->nco_rx);
       }
-      rx_timeout = RX_TIMEOUT;
     }
 
 
-    did_rx_ok=1;
     total_good_frames++;
     total_bytes += frame_len;
 
@@ -380,9 +395,6 @@ is_accept=0;
 
   }
   else {
-    nco_crcf_set_frequency(_qq->nco_rx, last_good_nco_freq);
-
-    did_rx_ok=0;
     total_bad_frames++;
     if(time(NULL)%4==0) {
       kbps=0;
@@ -414,73 +426,104 @@ void init_ofdm_rx(void) {
   _qq = _q->fs;
 
   cw_tone_init();
-
-  //ofdm_nco = nco_crcf_create(LIQUID_NCO);
-  //nco_crcf_set_frequency(ofdm_nco, 0); 
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
-void ofdm_rx_reset_nco(void) {
-  if (_qq)
-    nco_crcf_set_frequency(_qq->nco_rx, 0.0f);
-}
+// A CW tone was detected: open the gate.  From here on samples are
+// de-rotated by the tone's CFO estimate and fed to the frame synchronizer.
+////////////////////////////////////////////////////////////////////////////////////////////////////////
+static void rx_gate_open_on_cw_tone(void) {
+  float w;
 
-////////////////////////////////////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Apply a CW-tone CFO estimate to the inner NCO.  The XO is tuned from
-// CRC-valid frames only (ofdm_rx_accumulate_xo_cfo), not from the CW tone.
-////////////////////////////////////////////////////////////////////////////////////////////////////////
-static void apply_cw_tone_detection(void) {
-  float cfo = cw_tone_get_freq_offset();   // cycles/sample
-  nco_crcf_set_frequency(_qq->nco_rx, 2.0f * (float)M_PI * cfo);
+  rx_cw_cfo = cw_tone_get_freq_offset();   // cycles/sample
+  w = -2.0f * (float)M_PI * rx_cw_cfo;
+  rx_derot = 1.0f;
+  rx_derot_step = cosf(w) + sinf(w) * _Complex_I;
+
+  rx_gate_open = 1;
+  rx_gate_frame = 0;
+  rx_gate_count = 0;
+
   fprintf(stderr, "\nCW_TONE: CFO=%.6f rad/samp (%.1f Hz, metric=%.3f)",
-          2.0f * (float)M_PI * cfo,
-          cfo * (float)sample_freq_hz,
+          2.0f * (float)M_PI * rx_cw_cfo,
+          rx_cw_cfo * (float)sample_freq_hz,
           cw_tone_get_peak());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 void do_ofdm_rx(float complex sample) {
-  // While the frame-synchronizer is hunting for the PLCP preamble, run the
-  // CW tone correlator in parallel.  If a CW tone is detected, apply the
-  // estimated CFO to the inner NCO so that the subsequent PLCP sync has a
-  // better frequency starting point.  The XO correction is deferred until
-  // after the frame completes to avoid PLL re-lock disrupting the IQ stream.
-  if (_qq->state == OFDMFRAMESYNC_STATE_SEEKPLCP) {
-    if (cw_tone_execute(sample))
-      apply_cw_tone_detection();
-  }
-  ofdmflexframesync_execute(fs, &sample, 1);
+  do_ofdm_rx_batch(&sample, 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Batched RX: feeds N samples through the CW-tone correlator (only while
-// framesync is in SEEKPLCP at the start of the batch) and then through
-// ofdmflexframesync_execute as a single call.
+// RX sample path.  Every frame on the air starts with a CW tone (cw_tone.c),
+// and the receiver uses it two ways:
 //
-// Correctness vs the per-sample path: the CW tone is followed by a 16-sample
-// zero guard before the OFDM PLCP preamble, and liquid-dsp's framesync does
-// not consult nco_rx while in SEEKPLCP.  Setting nco_rx after running the
-// correlator over the batch — even if the CW detection happens mid-batch —
-// still occurs before the framesync reaches the PLCP/payload stages where
-// nco_rx is actually used.  The state check at start-of-batch is a coarse
-// gate; cw_tone_execute itself short-circuits cheaply once detected.
+//  - Gate: liquid's preamble search (an FFT every M/2 samples) only runs
+//    after a tone has been seen.  While the channel is idle the cheap CW
+//    correlator is all that runs.  The gate stays open until the frame it
+//    announced is finished, or for RX_GATE_TIMEOUT samples if no preamble
+//    follows (false detection), then the hunt for the next tone resumes.
+//
+//  - Wide CFO capture: samples are de-rotated by the tone's CFO estimate
+//    before the frame synchronizer sees them.  liquid's own preamble
+//    detection only tolerates about +/-12 kHz; the tone estimator covers
+//    +/-175 kHz, so nodes with poor crystals can still hear each other and
+//    then pull their references together.  liquid's nco_rx tracks whatever
+//    residual is left.
+//
+// The cost of the gate is that a frame whose tone is missed is lost; the
+// tone is detectable several dB below the SNR the QPSK payload needs.
+//
+// Loopback mode (self tests) feeds frames that have no CW tone, so there the
+// frame synchronizer sees every sample unchanged.
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 void do_ofdm_rx_batch(float complex *samples, int n) {
-  // Run the CW-tone correlator only when (a) framesync is hunting for
-  // PLCP and (b) the correlator hasn't already latched a detection.  After
-  // a successful detection cw_tone_execute short-circuits cheaply, but
-  // between back-to-back RX frames the framesync drops back to SEEKPLCP
-  // while cw_detected stays latched — without this gate we'd run an
-  // n-iteration no-op loop on every batch in that state.
-  if (_qq->state == OFDMFRAMESYNC_STATE_SEEKPLCP && !cw_tone_was_detected()) {
-    for (int i = 0; i < n; i++) {
-      if (cw_tone_execute(samples[i])) {
-        apply_cw_tone_detection();
-        break;
+  float complex buf[RX_GATE_CHUNK];
+  int i = 0;
+  int j;
+
+  if (loopback_mode) {
+    ofdmflexframesync_execute(fs, samples, (unsigned int)n);
+    return;
+  }
+
+  while (i < n) {
+
+    if (!rx_gate_open) {
+      while (i < n) {
+        if (cw_tone_execute(samples[i++])) {
+          rx_gate_open_on_cw_tone();
+          break;
+        }
       }
+      continue;
+    }
+
+    int chunk = (n - i > RX_GATE_CHUNK) ? RX_GATE_CHUNK : (n - i);
+    for (j = 0; j < chunk; j++) {
+      buf[j] = samples[i + j] * rx_derot;
+      rx_derot *= rx_derot_step;
+    }
+    rx_derot /= cabsf(rx_derot);   // keep the phasor on the unit circle
+    i += chunk;
+
+    // The callback can send an ACK, which resets the receiver (and this
+    // gate) before execute returns.
+    ofdmflexframesync_execute(fs, buf, (unsigned int)chunk);
+    if (!rx_gate_open)
+      continue;
+
+    if (_qq->state != OFDMFRAMESYNC_STATE_SEEKPLCP) {
+      rx_gate_frame = 1;
+    }
+    else if (rx_gate_frame) {
+      rx_gate_close();              // frame finished
+    }
+    else if ((rx_gate_count += chunk) >= RX_GATE_TIMEOUT) {
+      ofdmflexframesync_reset(fs);  // no preamble followed the tone
+      rx_gate_close();
     }
   }
-  ofdmflexframesync_execute(fs, samples, (unsigned int)n);
 }

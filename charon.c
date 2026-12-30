@@ -70,6 +70,7 @@ static int n;
 static int tx_retry;      //retransmissions left for the frame in flight
 static int awaiting_ack;  //frame in tap_buffer has been sent and isn't finished yet
 static int tx_sent;       //last do_tx() put the frame on the air
+static long long tx_airtime_usec;  //airtime of the last frame do_tx() sent
 static timer_obj *ack_timer;
 static timer_obj *symbol_timer;
 static timer_obj *agc_timer_fast;
@@ -85,7 +86,7 @@ static long long rssi;
 static long long in_gain;
 
 static uint8_t dst_ofdm0_mac[6];
-static uint8_t bat_route[32];
+static char bat_route[32];
 static int is_route;
 static uint32_t current_pid;
 uint8_t mac_to_ack[6];
@@ -369,10 +370,8 @@ int run_pluto_test(void) {
 
     ofdm_rx_set_loopback(1);
 
-    // Disable CW tone detector — self-coupling DC leakage triggers false
-    // detections that corrupt the framesync NCO.  The OFDM framesync finds
-    // the preamble on its own without CW-assisted CFO estimation.
-    cw_tone_disable();
+    // Loopback mode: the test frames carry no CW tone, so the receiver
+    // feeds every sample to the frame synchronizer (no CW gate).
 
     // Set RX gain high to pick up TX leakage
     pluto_set_in_gain(73);
@@ -399,7 +398,6 @@ int run_pluto_test(void) {
           pluto_receive();
       }
       ofdm_rx_reset();
-      ofdm_rx_reset_nco();
 
       // TX the OFDM frame through the real hardware.
       pluto_set_out_gain(tx_output_power_minus_dbm);
@@ -513,7 +511,10 @@ int main (int argc, char **argv) {
 
   read_config();
 
-  pluto_init_txrx();
+  if( pluto_init_txrx() == NULL ) {
+    fprintf(stderr, "\ncould not open the AD9361.  exiting\n");
+    return 1;
+  }
   pluto_set_enable_tx( 1 );
 
   if(save_tx_path) pluto_tx_save_open(save_tx_path);
@@ -589,6 +590,7 @@ void do_send_ack(uint8_t *ack_mac) {
 ///////////////////////////////////////////////////////////////////////////////////////
 void do_tx( uint8_t *buff, int len, int is_retrans, uint8_t *dst_mac, uint8_t is_broadcast, uint32_t pid) {
 
+ int tx_samples;
 
  sprintf(bat_route, "%02x:%02x:%02x:%02x:%02x:%02x",
     dst_mac[0],
@@ -623,8 +625,11 @@ void do_tx( uint8_t *buff, int len, int is_retrans, uint8_t *dst_mac, uint8_t is
  usleep(1);
 
   fprintf(stderr,"\nTAPDEV_IN -> RF_OUT , len=%d", n);
-  do_ofdm_tx(buff, len, is_retrans, 1, is_broadcast, dst_ofdm0_mac, pid);
-  tx_sent = 1;
+  tx_samples = do_ofdm_tx(buff, len, is_retrans, 1, is_broadcast, dst_ofdm0_mac, pid);
+  if( tx_samples > 0 ) {   //0: nothing went out (frame addressed to ourself)
+    tx_sent = 1;
+    tx_airtime_usec = (long long) tx_samples * 1000000LL / sample_freq_hz;
+  }
   timer_reset(ack_timer);
 
   if(is_retrans) fprintf(stderr,", tx_retry=%d", max_retrans-tx_retry);
@@ -660,11 +665,8 @@ void lbt_backoff(void) {
 ///////////////////////////////////////////////////////////////////////////////////////
 void check_agc(void) {
 
-    rssi = pluto_get_in_rssi();
-    in_gain = pluto_get_in_gain();
-
-    fprintf(stderr, "\nnoise_floor: %.1f dB, RSSI: %lld, in_gain %lld", cw_tone_get_noise_floor(), rssi, in_gain);
-
+  //called every 256 passes of the RX loop: only touch sysfs (and the log)
+  //when a timer is due
   if( timer_elapsed_usec(agc_timer_fast) > 10000) {
 
     rssi = pluto_get_in_rssi();
@@ -680,6 +682,8 @@ void check_agc(void) {
   }
 
   if( timer_elapsed_usec(agc_timer_slow) > 1000000) {
+    fprintf(stderr, "\nnoise_floor: %.1f dB, RSSI: %lld, in_gain %lld", cw_tone_get_noise_floor(), rssi, in_gain);
+
     if( in_gain < 73) {
       pluto_set_in_gain(73);
       pluto_set_in_gain_auto_fast();
@@ -692,6 +696,39 @@ void check_agc(void) {
     //seems like a good timer to put this here
     if(tcp_share_backoff>symbol_delay_timeout) tcp_share_backoff -= symbol_delay_timeout; 
   }
+}
+
+///////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////
+// How long to wait after a unicast transmission before retransmitting it:
+// the ACK wait plus a random backoff drawn from a contention window that
+// doubles with every retry.  next_retry is the retry this wait leads up to
+// (1 = first retransmission).  The backoff is random from the first retry on:
+// two senders that collided and both time out after the same fixed ACK wait
+// would otherwise collide again, and long frames only get one retry.  After
+// the last transmission there is nothing left to space out, so the frame is
+// given up after the plain ACK wait.
+//
+// The first window is a few times the frame's own airtime: senders that can't
+// hear each other only stop colliding once their retries are more than a
+// frame apart, however short the carrier-sense slot is.
+#define BACKOFF_SLOTS_MIN  16    //smallest first-retry window, in symbol_delay_timeout units
+#define BACKOFF_AIRTIMES   4     //first-retry window, in frame airtimes
+#define BACKOFF_SHIFT_MAX  4     //window stops doubling after 4 retries
+
+static long long unicast_ack_timeout(int next_retry, int retries_left) {
+  long long window;
+  int shift = next_retry - 1;
+
+  if( retries_left <= 0 ) return ack_delay_timeout;
+
+  if( shift < 0 ) shift = 0;
+  if( shift > BACKOFF_SHIFT_MAX ) shift = BACKOFF_SHIFT_MAX;
+  window = (long long) symbol_delay_timeout * BACKOFF_SLOTS_MIN;
+  if( window < tx_airtime_usec * BACKOFF_AIRTIMES ) window = tx_airtime_usec * BACKOFF_AIRTIMES;
+  window <<= shift;
+
+  return ack_delay_timeout + random() % window;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -732,16 +769,14 @@ void main_loop(void) {
       }
       else if( ack_elapsed > ack_timeout && sym_elapsed > symbol_delay_timeout ) {
         if( tx_retry > 0 ) {
+          tx_retry--;
           if( !is_broadcast ) {
-            ack_timeout = ack_delay_timeout;
-            int backoff_exp = max_retrans - tx_retry;
-            ack_timeout += (backoff_exp * backoff_exp) * (int) (symbol_delay_timeout+(random()%symbol_delay_timeout)); //exp backoff with randomness
+            ack_timeout = unicast_ack_timeout(max_retrans - tx_retry + 1, tx_retry);
           }
           else {
             ack_timeout = random()%symbol_delay_timeout;
           }
 
-          tx_retry--;
           do_tx(tap_buffer, n, 1, dst_mac, is_broadcast, current_pid);
           if( !tx_sent ) {
             awaiting_ack=0;
@@ -768,7 +803,6 @@ void main_loop(void) {
       if(!is_broadcast) {
         if( n  < 128 ) max_retrans = max_short_retrans;
             else max_retrans = max_long_retrans;
-        ack_timeout = ack_delay_timeout;
       }
       else {
         //broadcasts are never ACKed: repeat bcast_retrans times after a short random gap
@@ -780,6 +814,7 @@ void main_loop(void) {
 
       current_pid = (random()%ULONG_MAX); //used as unique identifier to allow droppng duplicate receptions of frames from re-transmission
       do_tx(tap_buffer, n, 0, dst_mac, is_broadcast, current_pid);
+      if( !is_broadcast ) ack_timeout = unicast_ack_timeout(1, max_retrans);  //needs the airtime do_tx measured
 
       if( tx_sent && (!is_broadcast || tx_retry>0) ) awaiting_ack=1;
       else n=0;

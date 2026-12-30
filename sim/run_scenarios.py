@@ -383,6 +383,21 @@ def cfo_dcxo(res):
     res.metric("delivery", r.delivery(0, 1))
 
 
+@scenario(quick=True)
+def wide_cfo(res):
+    """40 ppm XO offset (36.6 kHz, 3x liquid's own capture): the CW tone's CFO estimate carries the link."""
+    r = run_sim("wide_cfo", 2, ["link.0-1.loss_db=70", "node.1.ppm=40", "node.*.ext_refclk=1"],
+                traffic=TWO_WAY, duration=40)
+    res.add_run(r)
+    first = [abs(d["cfo_hz"]) for d in r.gt_links.get((0, 1), [])][:1]
+    res.check("link starts far outside liquid's +/-12 kHz capture", bool(first) and first[0] > 30000,
+              "initial |CFO| %s Hz" % fmt(first[0] if first else None))
+    cfo_check(res, r, "wide")
+    d = min(r.delivery(0, 1), r.delivery(1, 0))
+    res.metric("delivery", d)
+    res.check("delivery both ways >= 95% (frames decode before the XO loop converges)", d >= 0.95, "%.1f%%" % (100 * d))
+
+
 @scenario()
 def cfo_dcxo_large(res):
     """8 ppm offset (7.3 kHz at 915 MHz): pull-in through the step cap."""

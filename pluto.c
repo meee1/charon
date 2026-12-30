@@ -32,7 +32,6 @@
 #include <sys/time.h>
 
 #include "liquid/liquid.h"
-#include "filters/pluto/pluto_filters.h"
 #include "ad9361.h"
 
 #include "pluto.h"
@@ -43,17 +42,6 @@
 #include "config.h"
 
 #define XO_BASE_HZ 40000000LL
-
-struct iio_buffer {
-    const struct iio_device *dev;
-    void *buffer, *userdata;
-    size_t length, data_length;
-
-    uint32_t *mask;
-    unsigned int dev_sample_size;
-    unsigned int sample_size;
-    bool is_output, dev_is_high_speed;
-};
 
 static struct iio_device *phy;
 static struct iio_device *tx_dev;
@@ -79,16 +67,8 @@ static int pluto_tx_initialized=0;
 
 static int tx_enabled=0;
 
-static int llen;
-static int ii=0;
-static int n_rx;
-
-static long long prev_gain;
-
-int rx_timeout;
 static struct iio_context *ctx;
 static long long rssi;
-static int more_data;
 static int more_tx_data;
 
 long long pluto_current_gain;
@@ -196,9 +176,9 @@ struct iio_context * pluto_init_txrx() {
     ctx = iio_create_local_context();
     if (!ctx) {
         fprintf(stderr, "\n[pluto] ERROR: failed to create local IIO context");
-    } else {
-        fprintf(stderr, "\n[pluto] IIO context created successfully");
+        return NULL;
     }
+    fprintf(stderr, "\n[pluto] IIO context created successfully");
 
     phy = iio_context_find_device(ctx, "ad9361-phy");
     fprintf(stderr, "\n[pluto] ad9361-phy device: %p", (void*)phy);
@@ -212,6 +192,10 @@ struct iio_context * pluto_init_txrx() {
     tx_dev = iio_context_find_device(ctx, "cf-ad9361-dds-core-lpc");
     rx_dev = iio_context_find_device(ctx, "cf-ad9361-lpc");
     fprintf(stderr, "\n[pluto] tx_dev: %p, rx_dev: %p", (void*)tx_dev, (void*)rx_dev);
+    if (!phy || !tx_dev || !rx_dev) {
+        fprintf(stderr, "\n[pluto] ERROR: AD9361 IIO devices not found");
+        return NULL;
+    }
 
     rx0_i = iio_device_find_channel(rx_dev, "voltage0", 0);
     rx0_q = iio_device_find_channel(rx_dev, "voltage1", 0);
@@ -283,7 +267,7 @@ struct iio_context * pluto_init_txrx() {
 
       if (!rxbuf) {
           perror("Could not create RX buffer");
-          exit(0);
+          exit(1);
       }
 
       pluto_rx_initialized=1;
@@ -308,7 +292,7 @@ struct iio_context * pluto_init_txrx() {
 
       if (!txbuf) {
           perror("Could not create TX buffer");
-          exit(0);
+          exit(1);
       }
 
       iio_buffer_set_blocking_mode(txbuf,true);
@@ -322,22 +306,6 @@ struct iio_context * pluto_init_txrx() {
     fprintf(stderr, "\n[pluto] init complete");
 
     return ctx;
-}
-
-///////////////////////////////////////////////////////////////////////////////////////
-///////////////////////////////////////////////////////////////////////////////////////
-void pluto_set_filter() {
-  fprintf(stderr, "\n[pluto] loading FIR filter (%d bytes)", LTE1p4_MHz_ftr_len);
-  iio_device_attr_write_raw( phy,
-        "filter_fir_config",
-        LTE1p4_MHz_ftr,
-        LTE1p4_MHz_ftr_len);
-}
-///////////////////////////////////////////////////////////////////////////////////////
-///////////////////////////////////////////////////////////////////////////////////////
-void pluto_enable_fir(int enable) {
-  fprintf(stderr, "\n[pluto] FIR enable=%d", enable);
-  ad9361_set_trx_fir_enable(phy, enable);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -393,8 +361,6 @@ void enable_rx() {
 void disable_rx() {
 
   //fprintf(stderr, "\n[pluto] disabling RX (detuning +20 MHz from %lld Hz)", current_rx_freq);
-  prev_gain = pluto_get_in_gain();
-
   iio_channel_attr_write_longlong(
       phy_altvoltage0,
       "frequency",
@@ -745,6 +711,8 @@ static void pluto_adjust_dcxo(double delta_ppm) {
 
 ///////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////
+#define XO_CFO_MAX_CYCLES 0.125   // cycles/sample
+
 void pluto_apply_pss_xo_correction(float cfo_cycles_per_sample) {
   static struct timeval last_correction_tv;
   static int has_last_correction = 0;
@@ -762,10 +730,12 @@ void pluto_apply_pss_xo_correction(float cfo_cycles_per_sample) {
   double cfo_hz = (double)cfo_cycles_per_sample * (double)sample_freq_hz;
 
   // Reject obviously bogus CFO estimates.  Estimates come from CRC-valid
-  // frames only (ofdm_rx.c) and liquid's S0 CFO capture is about +/-22 kHz
-  // (pi/32 rad/sample at 1.4 MS/s), so anything beyond 20 kHz is suspect.
-  if (fabs(cfo_hz) > 20000.0) {
-    fprintf(stderr, "\n[pluto] XO correction: REJECTED CFO=%.1f Hz (exceeds 20 kHz limit)", cfo_hz);
+  // frames only (ofdm_rx.c): the CW-tone estimate (capture +/-0.125
+  // cycles/sample, 175 kHz at 1.4 MS/s) plus liquid's residual, so anything
+  // beyond the tone's capture range is suspect.
+  if (fabs(cfo_cycles_per_sample) > XO_CFO_MAX_CYCLES) {
+    fprintf(stderr, "\n[pluto] XO correction: REJECTED CFO=%.1f Hz (exceeds %.0f Hz limit)",
+            cfo_hz, XO_CFO_MAX_CYCLES * (double)sample_freq_hz);
     return;
   }
 
@@ -840,11 +810,19 @@ void pluto_rx_load_close(void) {
 
 ///////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////////////
+static inline int16_t tx_sample_to_i16(float v) {
+  v *= 8192.0f;
+  if (v >  32767.0f) return  32767;
+  if (v < -32768.0f) return -32768;
+  return (int16_t) v;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////
 int pluto_transmit(float complex *buffer, int len, int do_dump_rx, int is_last)
 {
 
-    llen = len;
-    //fprintf(stderr, "\n[pluto] TX: len=%d is_last=%d dump_rx=%d", len, is_last, do_dump_rx);
+    int ii;
 
     if(more_tx_data==0) {
       tx_p_dat = (char *) iio_buffer_first(txbuf,tx0_i);
@@ -853,10 +831,12 @@ int pluto_transmit(float complex *buffer, int len, int do_dump_rx, int is_last)
     }
 
 
-    for(ii=0; ii<llen; ii++) {
+    for(ii=0; ii<len; ii++) {
 
-      ((int16_t*)tx_p_dat)[0] = ((const int16_t) (creal( buffer[ii] )*8192.0));  //scale to work well for OFDM waveforms
-      ((int16_t*)tx_p_dat)[1] = ((const int16_t) (cimag( buffer[ii] )*8192.0));
+      //scale to work well for OFDM waveforms: 12 dB of headroom, and clip the
+      //rare peak beyond it instead of letting the int16 conversion wrap
+      ((int16_t*)tx_p_dat)[0] = tx_sample_to_i16( crealf( buffer[ii] ) );
+      ((int16_t*)tx_p_dat)[1] = tx_sample_to_i16( cimagf( buffer[ii] ) );
 
       if(tx_save_fp) {
         fwrite(tx_p_dat, sizeof(int16_t), 2, tx_save_fp);
@@ -866,7 +846,6 @@ int pluto_transmit(float complex *buffer, int len, int do_dump_rx, int is_last)
 
       if(tx_p_dat == tx_p_end) {
         iio_buffer_push(txbuf);
-        fprintf(stderr, "\n[pluto] TX: pushing intermitant buffer");
         tx_p_dat = (char *) iio_buffer_first(txbuf,tx0_i);
         tx_p_end = (char *) iio_buffer_end(txbuf);
         more_tx_data=1;
@@ -886,7 +865,6 @@ int pluto_transmit(float complex *buffer, int len, int do_dump_rx, int is_last)
 
       more_tx_data=0;
       iio_buffer_push(txbuf); //send out the last symbol to the dma
-      fprintf(stderr, "\n[pluto] TX: pushing final buffer and flushing RX");
 
       if(tx_save_fp) fflush(tx_save_fp);
 
@@ -913,7 +891,6 @@ void pluto_transmit_flush_tx(void) {
 
   more_tx_data = 0;
   iio_buffer_push(txbuf);
-  fprintf(stderr, "\n[pluto] TX: flush_tx (no RX drain)");
 
   if(tx_save_fp) fflush(tx_save_fp);
 }
@@ -937,29 +914,21 @@ int pluto_receive() {
     return 0;
   }
 
-  if(p_dat == p_end || !more_data) {
-    ssize_t nbytes = iio_buffer_refill(rxbuf);
-    if(nbytes == -EAGAIN || nbytes < 0) return 0;
-    n_rx = nbytes/4;
-    p_dat = iio_buffer_first(rxbuf,rx0_i);
-    p_end = iio_buffer_end(rxbuf);
-    more_data=1;
-  }
+  // Non-blocking: -EAGAIN until the next buffer is ready.
+  ssize_t nbytes = iio_buffer_refill(rxbuf);
+  if(nbytes <= 0) return 0;
 
   // Samples are contiguous int16 IQ pairs (validated at init: p_inc == 4).
-  if(n_rx > 0) {
-    int avail = (p_end - p_dat) / 4;
-    if(avail > n_rx) avail = n_rx;
+  // The whole refill is consumed here.
+  p_dat = iio_buffer_first(rxbuf,rx0_i);
+  p_end = iio_buffer_end(rxbuf);
+  {
+    int avail = (int)(((char *)p_end - (char *)p_dat) / 4);
+    if(avail > nbytes/4) avail = nbytes/4;
     rx_sample_count += avail;
     do_process_iq16_batch((const int16_t*)p_dat, avail);
-    p_dat += avail * 4;
-    n_rx -= avail;
-    if(n_rx == 0) {
-      more_data = (p_dat != p_end) ? 1 : 0;
-    }
   }
 
- 
 
   struct timeval now;
   gettimeofday(&now, NULL);
