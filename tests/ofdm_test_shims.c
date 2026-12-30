@@ -88,8 +88,10 @@ int got_ack_call_count = 0;
 int lbt_backoff_call_count = 0;
 
 void lbt_backoff(void) { lbt_backoff_call_count++; }
-void do_send_ack(uint8_t *ack_mac) { (void)ack_mac; send_ack_call_count++; }
-void do_got_ack(void) { got_ack_call_count++; }
+uint32_t send_ack_last_pid = 0;
+uint32_t got_ack_last_pid = 0;
+void do_send_ack(uint8_t *ack_mac, uint32_t pid) { (void)ack_mac; send_ack_last_pid = pid; send_ack_call_count++; }
+void do_got_ack(uint32_t pid) { got_ack_last_pid = pid; got_ack_call_count++; }
 void reset_agc_timer(void) {}
 void check_agc(void) {}
 

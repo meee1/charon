@@ -43,11 +43,11 @@ pluto.c           PlutoSDR hardware interface via libiio/AD9361 (AGC, frequency,
 ofdm_tx.c         OFDM frame modulation using liquid-dsp ofdmflexframegen
 ofdm_rx.c         OFDM frame demodulation using liquid-dsp ofdmflexframesync
 tap_device.c      TAP network device (ofdm0) creation, bridge setup, frame wrapping
-tcp_subs.c        TCP MSS/window rewriting to prevent link overflow (TCP checksum
+tcp_subs.c        TCP MSS/window rewriting on every SYN (ECN ones included) to prevent link overflow (TCP checksum
                   adjusted incrementally, RFC 1624)
 config.c          Runtime config via PlutoSDR u-boot environment (fw_printenv), and
                   network bridge setup (batman-adv, TAP, mesh-bridge, taskset)
-util.c            Batman-adv route table parsing
+util.c            Batman-adv route table parsing, next-hop cache (8 destinations, misses cached 0.5 s)
 crc.c             CRC-32 calculations
 timers.c          Microsecond-resolution timers (gettimeofday-based)
 glibc_compat.c    glibc compatibility shims — wraps __isoc23_strtol, __isoc23_strtoll,
@@ -124,7 +124,7 @@ The tone is offset from DC to avoid carrier leakage in the AD9361 direct-convers
   (>= 0.70), i.e. the tone spans the whole window. A dip back under the threshold while the tone
   is still entering just disarms the detector
 - **Gate** (`do_ofdm_rx_batch`): liquid-dsp's frame synchronizer (an FFT every 32 samples while searching) only runs after a tone has been detected. The gate closes when the frame ends, or after 512 samples if no preamble follows the tone. While idle only the tone correlator runs. A frame whose tone is missed is lost; the tone is detectable below the SNR the QPSK payload needs, and measured sensitivity is unchanged. Loopback mode (`--loopback-test`, `--pluto-test`) bypasses the gate because those frames carry no tone
-- **Wide capture**: once the gate opens, samples are de-rotated by the tone's CFO estimate before liquid-dsp sees them. liquid's own preamble detection only tolerates about ±12 kHz; with de-rotation frames decode across the tone's ±175 kHz range (±190 ppm at 915 MHz, ±70 ppm at 2.4 GHz), so nodes with poor crystals can hear each other and then converge
+- **Wide capture**: once the gate opens, samples are de-rotated by the tone's CFO estimate before liquid-dsp sees them. liquid's own preamble detection only tolerates about ±12 kHz; with de-rotation frames decode across the tone's ±175 kHz range in software (±190 ppm at 915 MHz, ±70 ppm at 2.4 GHz), so nodes with poor crystals can hear each other and then converge. On the air the limit is the receive filter: the signal edge reaches Nyquist at ±126 kHz, and beyond that the outer subcarriers are cut (the simulator does not model the filter)
 - **Correction**: The reference oscillator (`pluto_apply_pss_xo_correction`) is tuned only from CRC-valid frames: the CW-tone estimate plus liquid's end-of-frame NCO residual, averaged over 8 frames (`ofdm_rx_accumulate_xo_cfo`). Each node applies half the measured CFO. Estimates beyond ±0.125 cycles/sample are rejected
 - **Reference tuning**: AD936x DCXO (`dcxo_tune_coarse`/`dcxo_tune_fine`) when the chip drives a crystal, which moves LO and sample clock together. Stock PlutoSDR uses an external TCXO (`adi,xo-disable-use-ext-refclk-enable`), where the driver rejects DCXO writes with -ENODEV; Charon then falls back to `xo_correction`, which recomputes the LO and BBPLL dividers. The DCXO loop caps each step at 0.25 ppm, flips its sign if the CFO keeps growing, and halves its step size on overshoot
 - **Cost**: ~4 multiply-adds per sample
@@ -133,14 +133,15 @@ The tone is offset from DC to avoid carrier leakage in the AD9361 direct-convers
 ### MAC Layer Detail (`charon.c`)
 
 `main_loop()` implements CSMA with listen-before-talk:
-1. Call `pluto_receive()` continuously while channel is active (`OFDMFRAMESYNC_STATE_SEEKPLCP` not set), and while the frame in flight waits for its ACK (stops as soon as the ACK arrives)
-2. AGC is checked periodically (fast: 10 ms, slow: 1 s)
+1. Call `pluto_receive()` continuously while the channel is busy (`ofdm_rx_channel_busy()`: a frame is being received, or a CW tone has just announced one), and while the frame in flight waits for its ACK (stops as soon as the ACK arrives). The RX buffer is 2048 samples (1.5 ms), which bounds how stale carrier sense can be
+2. AGC is checked periodically (fast: 10 ms while busy). After 1 s without a good frame the gain goes back to maximum with the chip's fast-attack AGC (`agc_recover`); this also runs while idle, but never in the middle of a frame
 3. After channel clears, retransmit the frame in flight if its ACK timed out. Each retry waits the ACK timeout plus a random backoff (`unicast_ack_timeout`): the window starts at the larger of 16 × `symbol_delay_timeout` and 4 × the frame's airtime and doubles per retry (up to 16×). Every transmission, the last retry included, gets the full ACK wait before the frame is given up
 4. Read a new frame from the TAP device only when nothing is in flight or queued (`tap_buffer` is never overwritten while a frame waits for the channel)
-5. Transmit after `symbol_delay_timeout` has elapsed
+5. Transmit after `symbol_delay_timeout` has elapsed, plus a random 0 or 2 ms (`CONTEND_SLOTS`) when the channel was just in use, so the two ends of a link don't both start right after an ACK
 6. Set `tx_retry` to `max_short_retrans` (<128 B frames) or `max_long_retrans` (>=128 B)
 7. Broadcast frames are repeated `bcast_retrans` times after a short random gap, with no ACK wait; receivers drop the repeats by pid
 8. RX drops CRC-valid frames shorter than the Charon header or longer than `MAX_FRAME_LEN`
+9. An ACK is sent 1.5 ms (`ACK_TURNAROUND_USEC`) after the frame, when the sender is listening again, and carries the frame's pid; the sender only accepts the ACK for the frame in flight
 
 ## Architecture and Conventions
 
@@ -202,7 +203,7 @@ The tone is offset from DC to avoid carrier leakage in the AD9361 direct-convers
 
 ## Critical Constraints (DO NOT)
 
-- **Do not change `sample_freq_hz`** — it is fixed at 1.4 MHz. The AD9361 hardware filter chain (`ad9361_set_bb_rate_custom_filter_auto`) is configured for this rate; there is no longer a software FIR stage.
+- **Do not change `sample_freq_hz`** — it is fixed at 1.4 MHz. The AD9361 hardware filter chain (`ad9361_set_bb_rate_custom_filter_manual`, FIR passband to 0.5 × rate, stopband from 0.6 × rate, analog bandwidth = `rf_bandwidth`; see `pluto_set_rate_and_filter`) is configured for this rate; there is no longer a software FIR stage.
 - **Do not remove `maxcpus`** u-boot setting — it enables the second CPU core needed for real-time sample processing.
 - **Do not set `enable_charon=0`** unless intentionally disabling mesh mode.
 
@@ -268,7 +269,7 @@ All parameters stored in PlutoSDR u-boot environment (set via `fw_setenv` on-dev
 | `ref_correction_ppm` | 6.15 | Frequency correction (**most critical** — narrow OFDM needs <1 ppm) |
 | `freq_rxtx_hz` | 915000000 | Operating frequency (915 MHz ISM) |
 | `sample_freq_hz` | 1400000 | Hardware sample rate delivered to software (AD9361 decimates internally; fixed, do not change) |
-| `rf_bandwidth` | 1400000 | RF filter bandwidth (1.4 MHz) |
+| `rf_bandwidth` | 1400000 | Analog filter bandwidth (1.4 MHz); values outside 0.8..2 × the sample rate fall back to the default |
 | `tx_output_power_minus_dbm` | 10 | TX power stored as positive; negated in code (-10 dBm / 100 uW, FCC Part 15) |
 | `max_short_retrans` | 8 | Retries for <128 byte frames |
 | `max_long_retrans` | 1 | Retries for >=128 byte frames |
@@ -296,7 +297,7 @@ Host USB <-> usb0 <-> mesh-bridge <-> bat0 (batman-adv) <-> ofdm0 (TAP) <-> Char
 - `bat0`: batman-adv mesh interface
 - `mesh-bridge`: Linux bridge joining bat0 and usb0
 - Charon ethernet frame type: `0x0420` with 4-byte PID for duplicate detection
-- ACK frames: 6-byte MAC address without payload
+- ACK frames: 10 bytes — MAC of the node being ACKed + pid of the ACKed frame (`CHARON_ACK_LEN`). Not compatible with builds that send 6-byte ACKs
 - `usb_batman_if=0` (default): standard bridge — usb0 and bat0 bridged together
 - `usb_batman_if=1`: usb0 also added to batman-adv (non-batman clients see mesh via ARP, less OGM traffic, slower discovery)
 - `charon` is pinned to CPU core 1 via `taskset` at startup (requires `maxcpus=2` u-boot env)

@@ -202,7 +202,8 @@ int do_tcp_subs(uint8_t *eth_frame_buffer, int frame_len) {
   uint8_t *tcp_bytes = (uint8_t *) tcp;
   memcpy(old_hdr, tcp_bytes, tcp_len);
 
-  if ( (tcp->tcp_flags == TCP_SYN || tcp->tcp_flags == (TCP_SYN | TCP_ACK)) ) {
+  //any SYN, whatever else is set with it (ECN-capable hosts send SYN|ECE|CWR)
+  if ( tcp->tcp_flags & TCP_SYN ) {
     sub_mss(TCP_MSS_SIZE, tcp->payload, tcp_len - (int)sizeof(tcp_hdr));
   }
 

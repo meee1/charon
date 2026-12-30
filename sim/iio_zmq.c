@@ -459,6 +459,11 @@ ssize_t iio_device_attr_write_raw(const struct iio_device *dev, const char *attr
 ///////////////////////////////////////////////////////////////////////////////////////
 // Buffers
 ///////////////////////////////////////////////////////////////////////////////////////
+int iio_device_set_kernel_buffers_count(const struct iio_device *dev, unsigned int nb_buffers) {
+  (void)dev; (void)nb_buffers;
+  return 0;
+}
+
 struct iio_buffer *iio_device_create_buffer(const struct iio_device *dev, size_t samples_count, bool cyclic) {
   (void)cyclic;
   struct iio_buffer *b = calloc(1, sizeof(*b));

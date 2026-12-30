@@ -524,6 +524,22 @@ static void test_linux_syn_options_preserved(void)
     TEST_PASS();
 }
 
+static void test_ecn_syn_is_rewritten(void)
+{
+    TEST_BEGIN("do_tcp_subs: SYN with ECE|CWR (ECN setup) gets MSS clamp and no window scale");
+    uint8_t buf[256];
+    int len = build_linux_syn(buf, 2302);
+    tcp_hdr *tcp = (tcp_hdr *)&((eth_frame *)buf)->ip_proto_payload;
+    tcp->tcp_flags = TCP_SYN | 0x40 | 0x80;              // SYN|ECE|CWR
+    tcp->chksum = htons(ref_tcp_checksum(buf));
+    TEST_ASSERT(do_tcp_subs(buf, len) == len);
+    uint8_t *o = tcp->payload;
+    TEST_ASSERT(((o[2] << 8) | o[3]) == 1460);
+    TEST_ASSERT(o[17] == TCP_OPT_NOOP && o[18] == TCP_OPT_NOOP && o[19] == TCP_OPT_NOOP);
+    TEST_ASSERT(ntohs(tcp->chksum) == ref_tcp_checksum(buf));
+    TEST_PASS();
+}
+
 static void test_corrupt_segment_stays_invalid(void)
 {
     TEST_BEGIN("do_tcp_subs: checksum is adjusted, not recomputed (corruption stays detectable)");
@@ -640,6 +656,7 @@ int main(void)
     RUN_TEST(test_tcpchksum_called_for_complete_frame);
 
     RUN_TEST(test_linux_syn_options_preserved);
+    RUN_TEST(test_ecn_syn_is_rewritten);
     RUN_TEST(test_corrupt_segment_stays_invalid);
     RUN_TEST(test_small_mss_not_raised);
     RUN_TEST(test_bad_ip_length_ignored);
