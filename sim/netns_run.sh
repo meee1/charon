@@ -54,6 +54,7 @@
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/netns_diagnostics.sh"
 BUILD=${CHARON_SIM_BUILD:-$HERE/build}   # override e.g. for an ASan build
 TOPO=line
 N=3
@@ -105,6 +106,10 @@ if [ "$BATMAN" = auto ] && [ "$ROOTLESS" = 0 ]; then
 fi
 if [ "$BATMAN" = on ] && ! command -v batctl >/dev/null; then
   echo "batman requested but batctl not installed" >&2; exit 2
+fi
+
+if [ "$BATMAN" = on ] && ! command -v tcpdump >/dev/null; then
+  echo "BATMAN diagnostics require tcpdump" >&2; exit 2
 fi
 
 RUN=$HERE/runs/netns_${TOPO}${N}
@@ -170,6 +175,11 @@ for i in $(seq 0 $((N - 1))); do
   } > "$RUN/node$i.env"
   if [ "$BATMAN" = on ]; then
     ip -n "$ns" link add usb0 type dummy
+    ip netns exec "$ns" env LC_ALL=C tcpdump -Z root -n -p -i any -s 0 -U \
+      -w "$RUN/node$i.pcap" > "$RUN/node$i.capture.log" 2>&1 &
+    capture_pid=$!
+    PIDS+=("$capture_pid")
+    netns_wait_capture "$capture_pid" "$RUN/node$i.capture.log" || exit 2
   fi
   if [ "$ROOTLESS" = 1 ]; then
     # unshare execs (no fork), so $! is charon_sim itself: nsenter target
@@ -229,6 +239,11 @@ if [ "$BATMAN" = off ]; then
   done
 fi
 
+# Preserve control-plane and bridge state before any test traffic is sent.
+for i in $(seq 0 $((N - 1))); do
+  netns_snapshot "$i" > "$RUN/node$i.before-tests.txt"
+done
+
 # --- tests --------------------------------------------------------------------
 FAIL=0
 check() {  # name, command...
@@ -258,13 +273,16 @@ rate=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('%.1f'
   "$RUN/iperf3.json" 2>/dev/null)
 [ -n "$rate" ] && echo "  iperf3 throughput: $rate kbit/s (received)"
 
+# Snapshot before cleanup, while all interfaces and BATMAN tables still exist.
+for i in $(seq 0 $((N - 1))); do
+  netns_snapshot "$i" > "$RUN/node$i.after-tests.txt"
+done
+
 # On failure, dump per-node network state and log tails (for CI logs)
 if [ "$FAIL" != 0 ]; then
   for i in $(seq 0 $((N - 1))); do
     echo "--- node$i: addr / route / neigh"
-    nx $i ip -br addr 2>&1 | sed 's/^/    /'
-    nx $i ip route 2>&1 | sed 's/^/    /'
-    nx $i ip neigh 2>&1 | sed 's/^/    /'
+    sed 's/^/    /' "$RUN/node$i.after-tests.txt"
     echo "--- node$i: log tail"
     tr '\r' '\n' < "$RUN/node$i.log" | grep -av 'samples/sec\|noise_floor\|^$' | tail -15 | sed 's/^/    /'
   done
