@@ -30,7 +30,7 @@ jobs:
     - name: Install simulator dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libliquid-dev libfftw3-dev libzmq3-dev libiio-dev libad9361-dev iperf3 batctl
+        sudo apt-get install -y libliquid-dev libfftw3-dev libzmq3-dev libiio-dev libad9361-dev iperf3 batctl tcpdump
     - name: Build simulator
       run: make -C sim -j4
     - name: RF channel scenarios (quick set)

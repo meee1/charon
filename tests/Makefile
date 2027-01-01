@@ -10,7 +10,7 @@ LDFLAGS = -lm
 OFDM_CFLAGS = $(CFLAGS) -Istubs
 OFDM_LDFLAGS = -lliquid -lfftw3f -lm
 
-TESTS = test_crc test_tcp_subs test_timers test_cw_tone test_cw_tone_channel test_cw_cfo_detection test_channel_model test_ofdm
+TESTS = test_crc test_tcp_subs test_timers test_cw_tone test_cw_tone_channel test_cw_cfo_detection test_channel_model test_ofdm test_tap_device
 
 all: $(TESTS)
 
@@ -65,7 +65,11 @@ ofdm_build/timers.o: ../timers.c ../timers.h | ofdm_build
 test_ofdm: $(OFDM_OBJS)
 	$(CC) -o $@ $(OFDM_OBJS) $(OFDM_LDFLAGS)
 
+test_tap_device: test_tap_device.c ../tap_device.c ../ethernet.h
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -I../third_party/libtuntap -I../sim/include -Wl,--gc-sections -o $@ $< $(LDFLAGS)
+
 check: $(TESTS)
+	bash test_netns_diagnostics.sh
 	@echo "==================================="
 	@echo "  Charon Unit Test Suite"
 	@echo "==================================="
